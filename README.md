@@ -1,1 +1,220 @@
-# mrp-pilot
+# MRP Pilot — standalone parts inventory for 3–5 users
+
+Standalone version of the Material Inventory MRP demo, built for the
+friend's-truck-repair-shop pilot: scan parts into locations and out to jobs,
+one shared live dataset, simultaneous check-in/out without double-spending
+stock. Plan: `../mrp-launch-implementation-plan-3-5-users.md`.
+
+## Architecture
+
+```
+Phones / tablets / desktop (PWA, installable)
+  -> Next.js app (this repo) on Vercel — HTTPS, custom domain
+  -> Supabase: Postgres + Auth + Row-Level Security + Realtime
+       - apply_movement() RPC = the only way stock changes
+         (transactional, on-hand validated at commit, idempotent)
+       - RLS: every table scoped by business_id + role permission matrix
+       - Realtime pushes stock changes to every signed-in screen
+```
+
+**Demo mode:** with no Supabase env vars set, the app runs on seeded local
+data (browser localStorage), clearly labeled DEMO MODE, with the same
+movement rules simulated in `lib/store.ts`. That is how you click through it
+today. Demo data is per-browser — it is **not** shared between people.
+
+## Run locally (demo mode, 2 minutes)
+
+```bash
+cd mrp-pilot
+npm install
+npm run dev        # http://localhost:3000
+```
+
+Sign in with the demo roster (PINs shown on screen): Mike/owner 1111,
+Sarah/admin 2222, Dana/parts 3333, Alex/tech 5555, Ben/tech 6666.
+Try: Scan (orange button) → type a new barcode → scan-to-add with opening
+stock; issue a part to RO-1042 as Alex; check Reports → Activity by person
+as Mike; change the permission matrix in Settings.
+
+Checks: `npm run typecheck`, `npm run build`.
+
+## Go live: exact steps for Stephan (~45 min of clicking, ~$45/mo)
+
+Nothing below has been done for you — accounts, payment, and domain are yours.
+
+### 1. Supabase (database + logins) — free to start, $25/mo Pro recommended
+1. supabase.com → Start your project → sign up (GitHub or email).
+2. New project: name `mrp-pilot`, strong database password (save it in your
+   password manager), region closest to Indiana (e.g. US East).
+3. Wait for provisioning. Then **SQL Editor → New query**: paste all of
+   `supabase/schema.sql`, Run. This creates tables, RLS, and the
+   `apply_movement` RPC.
+   - Already ran `schema.sql` before 2026-12-11? Run `supabase/realtime.sql`
+     once too — it adds the movements/parts/jobs/lists tables to the
+     Realtime publication so other users' screens refresh live. (Fresh
+     `schema.sql` runs already include this.)
+4. **Authentication → Users → Add user**: create your own login
+   (email + password). This becomes the owner.
+5. SQL Editor: adapt and run `supabase/seed-example.sql` (business name +
+   your email) to create the business and your owner membership, then
+   uncomment/run the starter dropdown lists + settings row.
+6. **Project Settings → API**: copy Project URL and `anon` public key.
+   (The `service_role` key is secret — never put it in the browser or git.)
+7. Before real shop data goes in: upgrade to **Pro ($25/mo)** for daily
+   backups / point-in-time restore. Free tier has no proper backups.
+
+### 2. Vercel (hosting) — $0 hobby, $20/mo Pro recommended
+1. vercel.com → sign up → Add New → Project.
+2. Import this folder as a git repo (push `mrp-pilot/` to GitHub first), or
+   deploy with the Vercel CLI (`npm i -g vercel && vercel`) from this folder.
+3. **Environment Variables** (Production + Preview):
+   - `NEXT_PUBLIC_SUPABASE_URL` = Project URL from step 1.6
+   - `NEXT_PUBLIC_SUPABASE_ANON_KEY` = anon key from step 1.6
+   - `SUPABASE_SERVICE_ROLE_KEY` = only if/when server admin routes are added
+4. Deploy. You get an `https://…vercel.app` URL immediately — camera
+   scanning requires HTTPS, which Vercel provides.
+5. Optional: buy a domain (~$15/yr, e.g. via Vercel Domains or Cloudflare)
+   and attach it in Project → Settings → Domains.
+
+With those two env vars set, the app runs in **live mode**: email sign-in,
+shared data for everyone, movements through the RPC, realtime refresh.
+The header shows a green **LIVE — shared data** badge. Without them it
+runs in clearly-labeled DEMO MODE on local seeded data.
+
+### 2b. Test live mode (10 min, before the shop's real data goes in)
+1. Open the Vercel URL → sign in with the owner email/password from step 1.4.
+   If you see "No business found for this login", re-run step 1.5 with your
+   exact email — the membership row is what links your login to the business.
+2. Add a part (Parts → Add a part, with opening stock at a location) and a
+   job (Jobs → Add a job).
+3. Open the same URL on a second phone, sign in as a second user (invite
+   them first — step 3 below) → the part and job are already there.
+4. On phone 1, issue 1 unit to the job; on phone 2 the on-hand count drops
+   within a second or two (Realtime). Try issuing more than is on hand —
+   you get "Only X left at …" instead of going negative.
+5. Reports → Activity by person shows both users' movements by name.
+
+**Budget: ~$45/mo** (Supabase Pro $25 + Vercel Pro $20) + ~$15/yr domain.
+You can start at $0/$0 to test, but do not put the shop's real inventory on
+the free database tier.
+
+### 3. Invite the 3–5 pilot users
+1. Supabase Dashboard → Authentication → Users → **Invite user** per person
+   (or Add user with a temporary password). Each tech gets their own login —
+   no shared accounts, so the audit trail means something.
+2. For each, add a membership row (SQL Editor), with their role:
+   ```sql
+   insert into public.memberships (business_id, user_id, display_name, role)
+   select '<business-id>', id, 'Alex', 'tech'
+   from auth.users where email = 'alex@example.com';
+   ```
+   Roles: `owner` / `admin` (full), `parts` (receive/count/edit parts),
+   `tech` (issue to jobs only). Fine-tune in Settings → Permission matrix.
+3. Each person opens the URL on their phone → browser menu →
+   **Add to Home Screen** (installs the PWA). Allow camera permission.
+4. Shared shop tablet: there is no PIN fast-switch in live mode yet —
+   each person signs in with their own email login (sign out from the
+   header to switch). A PIN switch needs a server route to verify PINs
+   against `pin_hash` without exposing hashes to the browser, which is
+   not built — see "What's NOT done yet".
+
+### 4. Load the shop's data
+- **Locations first**: create bins/shelves/trucks (code like `BIN-C1`),
+  print QR labels of the part number / location code for the bins.
+- **Parts CSV import format** (import screen is stubbed — see below; today
+  load via scan-to-add or SQL): one row per part-location opening balance:
+  ```csv
+  part_number,barcode,description,category,unit,supplier,cost,reorder_point,location_code,opening_qty
+  FLT-OIL-100,012345678905,"Oil filter, spin-on",Filters,ea,NAPA,14.50,6,BIN-A1,18
+  ```
+- Start with the top 100–200 fast movers, not the whole catalog.
+- Jobs use the shop's RO/job number; no invoicing.
+
+## How simultaneous use stays correct
+
+Stock is never edited directly. Every check-in/out/transfer/count is a
+movement, applied by the `apply_movement` Postgres function in one
+transaction: it locks the source stock row, validates on-hand at commit,
+writes the immutable movement row, and updates the balance atomically.
+Two techs issuing the last unit at once: first commit wins, second gets
+"Only 0 left at BIN-C1 for …". Each submission carries an idempotency key,
+so double-taps and Wi-Fi retries cannot duplicate a movement. Realtime
+pushes the new balance to everyone else's screen. Corrections are reversing
+movements with a reason — history is never rewritten.
+
+## Backups & data ownership
+
+- Supabase Pro: automated daily backups + point-in-time restore.
+  **Test a restore once before go-live** (Dashboard → Database → Backups).
+- In-app CSV export of movements anytime; full data is plain Postgres —
+  `pg_dump` via the connection string in Project Settings → Database.
+- No payment data is stored. Export = no lock-in; say so to the shop.
+
+## Security checklist
+
+- [x] HTTPS everywhere (Vercel), camera only over HTTPS
+- [x] RLS on every table; business isolation + role permission matrix
+- [x] Stock/movements writable only through the RPC (no direct-write policy)
+- [x] Passwords handled by Supabase Auth (hashed by Supabase, never in app code)
+- [ ] PIN fast-switch in live mode (see "What's NOT done yet" — deliberately
+      left out; verifying a PIN needs a server route, not browser code)
+- [x] Anon key is safe in the browser *because* RLS enforces access;
+      service-role key stays server-only and out of git (`.env.local` ignored)
+- [ ] Before charging anyone: business-structure / H-1B check with attorney
+- [ ] Session timeout + device revoke for shared tablets (see below)
+
+## What's wired now (Dec 10, 2026)
+
+- **Supabase Auth login**: email + password sign-in; the app loads your
+  business + membership (role) and shows a green LIVE badge. No membership
+  row → a plain-language screen telling you to run `seed-example.sql`.
+- **Shared live data**: parts, locations, stock, jobs, movements, dropdown
+  lists (categories/units/suppliers/customers), roster, permission matrix,
+  and settings all read from Supabase and render on the same screens.
+- **Movements through the RPC only**: every check-in / issue / return /
+  transfer / count calls `apply_movement` with an idempotency key; the
+  RPC's "Only X left at …" rejection is shown as-is. Opening stock on a
+  new part goes through the same RPC.
+- **Writes through Supabase**: part/job/location/list adds, role changes,
+  permission-matrix edits, business-name and settings edits all insert /
+  update in Supabase (RLS enforces the role rules); after each write the
+  screen re-fetches server truth.
+- **Realtime**: changes on any shared table (stock, movements, parts, jobs,
+  locations, lists, roster, settings) refresh every signed-in screen within
+  a second or two. Run `supabase/realtime.sql` once if your project was
+  created before Dec 11, 2026.
+- **Demo mode unchanged**: with no env vars, the app runs exactly as
+  before on seeded local data, labeled DEMO MODE, with PIN sign-in.
+
+## What's NOT done yet (honest list)
+
+- **PIN fast-switch in live mode**: the `pin_hash` column exists, but no
+  flow sets or verifies PINs. Verifying a PIN securely needs a server
+  route (browser code must never see hashes); until that exists, each
+  person signs in with their own email login. Demo-mode PINs are
+  demo-only and do not carry over.
+- CSV import screen with validation preview (format specified above).
+- Bin-label QR print sheet; part photos.
+- Session timeout, device list/revoke.
+- Offline scan queue (Phase 1.5 if bay Wi-Fi is weak).
+- Sentry error logging + uptime check; nightly export job.
+- "Last active owner can't be removed" trigger (app-level note only).
+- Storefront integration layer (QuickBooks/Excel/Outlook/Copilot), per-seat
+  billing, tenant #2 onboarding — after the pilot proves out.
+
+## File map
+
+```
+app/            layout, page, PWA manifest, global styles
+components/     App.tsx (PIN login, Home/Parts/Move/Jobs/Reports/Settings),
+                Scanner.tsx (ZXing live camera + photo fallback + manual)
+lib/            types.ts (roles/permissions), seed.ts (demo data),
+                store.ts (demo movement engine = RPC rules),
+                supabase.ts (client, RPC call, realtime subscribe),
+                live.ts (live-mode data layer: load state, membership,
+                part/job adds, Settings write-through)
+supabase/       schema.sql (tables, RLS, apply_movement RPC),
+                seed-example.sql (first business + owner),
+                realtime.sql (one-time Realtime enable for pre-Dec-11 projects)
+.env.example    copy to .env.local; absent = demo mode
+```
