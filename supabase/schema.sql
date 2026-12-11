@@ -11,7 +11,12 @@
 --     and immutable (corrections are reversing movements).
 -- ============================================================================
 
-create extension if not exists pgcrypto;
+-- pgcrypto: Supabase installs it in the `extensions` schema. If it is
+-- already installed (public or extensions) this is a no-op; the PIN
+-- functions below use search_path = public, extensions so unqualified
+-- crypt()/gen_salt() resolve wherever the extension lives.
+create schema if not exists extensions;
+create extension if not exists pgcrypto with schema extensions;
 
 -- ---------------------------------------------------------------- businesses
 create table if not exists public.businesses (
@@ -256,7 +261,7 @@ end $$;
 -- 5 wrong attempts locks that user for 5 minutes.
 create or replace function public.verify_pin(
   p_business_id uuid, p_membership_id uuid, p_pin text)
-returns jsonb language plpgsql security definer set search_path = public as $$
+returns jsonb language plpgsql security definer set search_path = public, extensions as $$
 declare
   v_cred public.pin_credentials;
   v_member public.memberships;
@@ -304,7 +309,7 @@ end $$;
 -- owner can set an owner's PIN.
 create or replace function public.set_pin(
   p_business_id uuid, p_membership_id uuid, p_pin text)
-returns void language plpgsql security definer set search_path = public as $$
+returns void language plpgsql security definer set search_path = public, extensions as $$
 declare v_target public.memberships;
 begin
   if not public.has_permission(p_business_id, 'manage_people') then
@@ -346,7 +351,7 @@ end $$;
 -- Add a PIN-only user (no Supabase Auth account). Returns membership id.
 create or replace function public.create_pin_user(
   p_business_id uuid, p_display_name text, p_role text, p_pin text)
-returns uuid language plpgsql security definer set search_path = public as $$
+returns uuid language plpgsql security definer set search_path = public, extensions as $$
 declare v_id uuid;
 begin
   if not public.has_permission(p_business_id, 'manage_people') then
