@@ -29,14 +29,21 @@ Phones / tablets / desktop (PWA, installable)
   panel (business/defaults, people & roles, permission matrix, managed
   dropdown lists with rename/merge/delete, sticky save bar).
 - **Tech view** (phone-first): bottom nav with a big orange Scan button —
-  Find (big search, location chips, Issue/Transfer/Return), Move
-  (few taps, qty stepper, searchable part picker), Jobs (issue/return and
-  **Mark job finished** / reopen). Techs always land
+  Find (big search, location chips, Issue/Transfer), Move
+  (few taps, qty stepper, searchable part picker), Jobs (issue, return
+  from the job, and **Mark job finished** / reopen). There is no Return
+  tab: a return only ever reverses a part issued to a specific job, so
+  returns start from that job's "Still out on this job" list and are
+  capped at what's still out on it (enforced in the database RPC, not
+  just the UI). Adding new stock is **Receive into stock**, Parts/Admin
+  by default. Techs always land
   here; owner/admin/parts switch with the Admin/Tech toggle in the header.
-  Techs default to issue/return + closing out jobs — tick **Transfer parts
-  between locations** for the tech role in Settings → Permission matrix if
-  they should transfer between locations; untick **Close out / reopen jobs**
-  there if techs should not close jobs.
+  Techs default to issue/return-from-job + closing out jobs — tick
+  **Transfer parts between locations** for the tech role in
+  Settings → Permission matrix if they should transfer between locations;
+  untick **Close out / reopen jobs** there if techs should not close jobs.
+  Receive/count are Parts/Admin by default; tick them for tech only if
+  techs really should add stock or adjust counts.
 
 **Scanner:** rear camera in HD with an aiming frame and "Scanning…"
 status; reads QR, Data Matrix, PDF417, Aztec, Code 128/39/93, UPC/EAN,
@@ -154,7 +161,7 @@ PIN user managed in the app:
    admin/owner PINs land in Admin view. Every movement is stamped with
    the PIN actor and validated against their role in the database.
 5. Roles: `owner` / `admin` (full), `parts` (receive/count/edit parts),
-   `tech` (issue/return + close out jobs; tick **transfer** in Settings →
+   `tech` (issue, return from jobs, close out jobs; tick **transfer** in Settings →
    Permission matrix if techs should transfer, untick **Close out / reopen
    jobs** if they should not close jobs). Admins can rename, re-role,
    deactivate, reset/clear PINs, and remove users in Settings → People.
@@ -242,6 +249,19 @@ movements with a reason — history is never rewritten.
   locations, lists, roster, settings) refresh every signed-in screen within
   a second or two. Run `supabase/realtime.sql` once if your project was
   created before Dec 11, 2026.
+- **Returns come from jobs**: no free-standing Return tab/button. Tech
+  Jobs (open and recently finished) and Admin job cards list parts still
+  out on the job, each with **Return to stock** (destination defaults to
+  the bin it was issued from). Admin Move keeps a Return tab, job-first:
+  pick the job, then only parts still out on it can be picked/scanned.
+  `apply_movement` enforces it server-side — job required, job in this
+  business, quantity capped at issued-minus-returned for that part+job —
+  and demo mode enforces the same rules locally. Existing projects: run
+  `supabase/migration-return-requires-job.sql` once (the UI enforces the
+  rules immediately; until the migration runs the old RPC would still
+  accept a hand-crafted no-job return). That migration also strips
+  **receive**/**count** from the tech role in any saved permission
+  matrix (defaults already exclude them; re-tick in Settings if wanted).
 - **Techs close out jobs**: "Mark job finished" / "Reopen job" in Tech
   Jobs and Admin Jobs, gated by the **Close out / reopen jobs** permission
   (default on for every role; Settings → Permission matrix turns it off
@@ -280,7 +300,9 @@ lib/            types.ts (roles/permissions), seed.ts (demo data),
 supabase/       schema.sql (tables, RLS, apply_movement + PIN RPCs),
                 migration-pin-users.sql (one-time PIN upgrade for live
                 projects), migration-tech-close-jobs.sql (one-time
-                tech job close-out upgrade), seed-example.sql (first
+                tech job close-out upgrade),
+                migration-return-requires-job.sql (one-time
+                return-loophole fix), seed-example.sql (first
                 business + owner),
                 realtime.sql (one-time Realtime enable for pre-Dec-11
                 projects), fix-grants.sql (older projects)

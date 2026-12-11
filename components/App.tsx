@@ -2,7 +2,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Scanner from "./Scanner";
 import { seedState } from "@/lib/seed";
-import { applyMovement, findPartByCode, newIdempotencyKey, onHand } from "@/lib/store";
+import { applyMovement, findPartByCode, newIdempotencyKey, onHand, outstandingOnJob, outstandingQty } from "@/lib/store";
 import { getSupabase, isSupabaseConfigured, subscribeBusiness, applyMovementRpc, supabaseConfigError } from "@/lib/supabase";
 import {
   friendlyError, liveAddJob, liveAddListOption, liveAddPart, loadLiveState,
@@ -322,12 +322,14 @@ export default function App() {
   const [moveTo, setMoveTo] = useState("");
   const [moveJobId, setMoveJobId] = useState("");
 
-  const startMove = useCallback((type: MovementType, partId = "", from = "", jobId = "") => {
+  const startMove = useCallback((type: MovementType, partId = "", from = "", jobId = "", to = "") => {
     setMoveType(type);
-    if (partId) setMovePartId(partId);
+    // Set every field, never inherit leftovers from a previous move — a
+    // stale job id must not silently attach to the next issue/return.
+    setMovePartId(partId);
     setMoveFrom(from);
-    setMoveTo("");
-    if (jobId) setMoveJobId(jobId);
+    setMoveTo(to);
+    setMoveJobId(jobId);
     setMoveQty(1);
     setDetailPartId(null);
     setScreen("move");
@@ -339,6 +341,18 @@ export default function App() {
     if (!part) { say("Choose or scan a part first."); return false; }
     if (!(moveQty > 0)) { say("Quantity must be greater than zero."); return false; }
     if (moveType === "issue" && !moveJobId) { say("Pick the job this part is for."); return false; }
+    if (moveType === "return") {
+      if (!moveJobId) {
+        say("Returns must come from a job — pick the job this part was issued to. To add new stock, use Receive into stock.");
+        return false;
+      }
+      const job = state.jobs.find((j) => j.id === moveJobId);
+      const outstanding = outstandingQty(state, moveJobId, movePartId);
+      if (moveQty > outstanding) {
+        say(`Only ${qtyFmt(outstanding)} of this part are still out on job ${job?.number ?? "?"}. You can't return more than was issued to that job.`);
+        return false;
+      }
+    }
     if ((moveType === "issue" || moveType === "transfer") && !moveFrom) { say("Pick where the part is coming from."); return false; }
     if ((moveType === "check_in" || moveType === "return" || moveType === "transfer" || moveType === "count") && !moveTo) {
       say("Pick the destination location."); return false;
@@ -676,7 +690,7 @@ type Shared = {
   openContextScanner: () => void;
   registerScanTarget: (t: { title: string; onCode: (c: string) => void }) => () => void;
   setJobStatus: (job: Job, status: "open" | "done") => Promise<void>;
-  startMove: (type: MovementType, partId?: string, from?: string, jobId?: string) => void;
+  startMove: (type: MovementType, partId?: string, from?: string, jobId?: string, to?: string) => void;
   setDetailPartId: (id: string | null) => void;
   lowStock: Part[]; inventoryValue: number;
   shortages: { line: AppState["jobLines"][number]; issued: number; stillNeeded: number; have: number; short: number }[];
@@ -753,7 +767,7 @@ function AdminShell(props: Shared & {
         {active === "locations" && <LocationsAdmin {...props} />}
         {active === "move" && (
           <>
-            <h1>Issue, transfer or receive parts</h1>
+            <h1>Move parts</h1>
             <MoveForm {...props} move={props.move} tech={false} />
             <h2>Recent part movements</h2>
             <MovementList state={props.state} locCode={props.locCode} limit={20} />
@@ -1334,6 +1348,8 @@ function JobCard(props: Shared & { job: Job }) {
         </div>
       )}
 
+      <h3>Return parts from this job</h3>
+      <OutstandingReturns {...props} job={job} />
       {issuedMovements.length > 0 && (
         <>
           <h3>Parts issued to / returned from this job</h3>
@@ -1704,8 +1720,9 @@ function Settings(props: Shared) {
           </table>
         </div>
         <p className="muted">
-          Owner always has full access. Techs default to issuing parts to jobs, taking returns and
-          closing out jobs — tick
+          Owner always has full access. Techs default to issuing parts to jobs, returning parts
+          from jobs (never more than was issued to that job) and closing out jobs. Receiving new
+          stock and counting are Parts/Admin by default — tick
           <strong> Transfer parts between locations</strong> for tech if they should move parts between
           locations from the phone. {props.live
             ? "Enforced by Row-Level Security in the database, not just the UI."
@@ -2120,13 +2137,13 @@ function TechShell(props: Shared & { screen: Screen; setScreen: (s: Screen) => v
         {active === "find" && <TechFind {...props} />}
         {active === "move" && (
           <>
-            <h1>Issue, transfer or return a part</h1>
+            <h1>{props.move.moveType === "return" ? "Return part to stock" : "Move a part"}</h1>
             <MoveForm {...props} move={props.move} tech />
           </>
         )}
         {active === "jobs" && <TechJobs {...props} />}
       </main>
-      <nav className="bottom-nav" aria-label="Tech">
+      <nav className={can("receive") ? "bottom-nav" : "bottom-nav four"} aria-label="Tech">
         <button className={active === "find" ? "bottom-link active" : "bottom-link"} onClick={() => setScreen("find")}>
           <span aria-hidden>⌕</span>Find
         </button>
@@ -2139,9 +2156,11 @@ function TechShell(props: Shared & { screen: Screen; setScreen: (s: Screen) => v
         <button className={active === "jobs" ? "bottom-link active" : "bottom-link"} onClick={() => setScreen("jobs")}>
           <span aria-hidden>▤</span>Jobs
         </button>
-        <button className="bottom-link" onClick={() => props.startMove(can("receive") ? "check_in" : "return")}>
-          <span aria-hidden>↓</span>{can("receive") ? "Receive" : "Return"}
-        </button>
+        {can("receive") && (
+          <button className="bottom-link" onClick={() => props.startMove("check_in")}>
+            <span aria-hidden>↓</span>Receive
+          </button>
+        )}
       </nav>
     </div>
   );
@@ -2196,11 +2215,6 @@ function TechFind(props: Shared) {
                     Transfer
                   </button>
                 )}
-                {can("issue") && (
-                  <button className="btn" onClick={() => props.startMove("return", p.id)}>
-                    Return
-                  </button>
-                )}
               </div>
             </article>
           );
@@ -2210,6 +2224,43 @@ function TechFind(props: Shared) {
         )}
       </div>
     </>
+  );
+}
+
+/**
+ * Parts still out on a job (issued minus returned), each with its own
+ * Return button. This is where returns start: from the job, against a
+ * part that was actually issued to it, capped at what's still out.
+ * There is deliberately no free-standing "return any part" entry point.
+ */
+function OutstandingReturns(props: Shared & { job: Job }) {
+  const { state, can, job } = props;
+  const lines = outstandingOnJob(state, job.id);
+  if (lines.length === 0) {
+    return <p className="muted small">Nothing still out on this job — no parts to return.</p>;
+  }
+  return (
+    <div className="outstanding">
+      <span className="muted small">Still out on this job:</span>
+      {lines.map((l) => {
+        const part = state.parts.find((x) => x.id === l.partId);
+        if (!part) return null;
+        return (
+          <div key={l.partId} className="row-between wrap">
+            <span>
+              <strong>{qtyFmt(l.outstanding)} × {part.partNumber}</strong>{" "}
+              <span className="muted">{part.description}</span>
+            </span>
+            {can("issue") && (
+              <button className="btn small" onClick={() =>
+                props.startMove("return", part.id, "", job.id, l.lastIssueFromLocationId ?? "")}>
+                Return to stock
+              </button>
+            )}
+          </div>
+        );
+      })}
+    </div>
   );
 }
 
@@ -2224,7 +2275,6 @@ function TechJobs(props: Shared) {
       <div className="tech-cards">
         {open.map((job) => {
           const lines = state.jobLines.filter((l) => l.jobId === job.id);
-          const issued = state.movements.filter((m) => m.jobId === job.id && m.type === "issue");
           return (
             <article key={job.id} className="tech-card">
               <div className="tech-card-main static">
@@ -2237,24 +2287,13 @@ function TechJobs(props: Shared) {
                     ).join(", ")}
                   </span>
                 )}
-                {issued.length > 0 && (
-                  <span className="muted">
-                    Issued: {issued.slice(0, 4).map((m) =>
-                      `${qtyFmt(m.qty)} × ${state.parts.find((p) => p.id === m.partId)?.partNumber ?? "?"}`,
-                    ).join(", ")}{issued.length > 4 ? "…" : ""}
-                  </span>
-                )}
               </div>
+              <OutstandingReturns {...props} job={job} />
               <div className="tech-actions">
                 {can("issue") && (
-                  <>
-                    <button className="btn primary" onClick={() => props.startMove("issue", "", "", job.id)}>
-                      Issue part to {job.number}
-                    </button>
-                    <button className="btn" onClick={() => props.startMove("return", "", "", job.id)}>
-                      Return part to stock
-                    </button>
-                  </>
+                  <button className="btn primary" onClick={() => props.startMove("issue", "", "", job.id)}>
+                    Issue part to {job.number}
+                  </button>
                 )}
                 {can("close_jobs") && (
                   <button className="btn" onClick={() => void props.setJobStatus(job, "done")}>
@@ -2280,6 +2319,7 @@ function TechJobs(props: Shared) {
                     {job.closedAt ? ` · ${new Date(job.closedAt).toLocaleString()}` : ""}
                   </span>
                 </div>
+                <OutstandingReturns {...props} job={job} />
                 {can("close_jobs") && (
                   <div className="tech-actions">
                     <button className="btn" onClick={() => void props.setJobStatus(job, "open")}>
@@ -2303,7 +2343,9 @@ function MoveForm(props: Shared & { move: MoveProps; tech: boolean }) {
   const types: [MovementType, string, boolean][] = [
     ["issue", "Issue part to job", can("issue")],
     ["transfer", "Transfer part", can("transfer")],
-    ["return", "Return part to stock", can("issue")],
+    // Techs get no Return tab: returns start from the job (Jobs screen).
+    // Admin keeps the tab, but it is job-first and capped the same way.
+    ["return", "Return part to stock", !tech && can("issue")],
     ["check_in", "Receive into stock", can("receive")],
     ["count", "Count stock", can("count")],
   ];
@@ -2312,6 +2354,11 @@ function MoveForm(props: Shared & { move: MoveProps; tech: boolean }) {
   const places = part ? state.stock.filter((s) => s.partId === part.id) : [];
   const needsFrom = move.moveType === "issue" || move.moveType === "transfer";
   const needsTo = move.moveType !== "issue";
+  const isReturn = move.moveType === "return";
+  const returnJob = isReturn ? state.jobs.find((j) => j.id === move.moveJobId) : undefined;
+  const returnLines = isReturn && move.moveJobId ? outstandingOnJob(state, move.moveJobId) : [];
+  const returnOutstanding = isReturn && move.moveJobId && move.movePartId
+    ? outstandingQty(state, move.moveJobId, move.movePartId) : 0;
 
   // While the move form is open, the single Scan part button picks the
   // part being moved (job stays as set — e.g. issuing from a job).
@@ -2327,7 +2374,22 @@ function MoveForm(props: Shared & { move: MoveProps; tech: boolean }) {
     onCode: (code) => {
       const { state: s, say } = scanCtxRef.current;
       const found = findPartByCode(s, code);
-      if (found) {
+      if (found && moveRef.current.moveType === "return") {
+        const jobId = moveRef.current.moveJobId;
+        if (!jobId) {
+          say("Pick the job first — a return comes off the job the part was issued to.");
+          return;
+        }
+        const line = outstandingOnJob(s, jobId).find((l) => l.partId === found.id);
+        if (!line) {
+          const job = s.jobs.find((j) => j.id === jobId);
+          say(`${found.partNumber} wasn't issued to job ${job?.number ?? "?"} (or it's already been returned), so it can't be returned from that job.`);
+          return;
+        }
+        moveRef.current.setMovePartId(found.id);
+        if (line.lastIssueFromLocationId) moveRef.current.setMoveTo(line.lastIssueFromLocationId);
+        say(`Selected ${found.partNumber} — ${qtyFmt(line.outstanding)} still out on this job.`);
+      } else if (found) {
         moveRef.current.setMovePartId(found.id);
         const first = s.stock.find((x) => x.partId === found.id && x.qty > 0);
         const type = moveRef.current.moveType;
@@ -2340,7 +2402,8 @@ function MoveForm(props: Shared & { move: MoveProps; tech: boolean }) {
   }), [registerScanTarget]);
   // Keep the selected type legal for this role (e.g. tech landing on count).
   useEffect(() => {
-    if (visible.length && !visible.some(([t]) => t === move.moveType)) {
+    const returnFromJob = move.moveType === "return" && can("issue");
+    if (visible.length && !returnFromJob && !visible.some(([t]) => t === move.moveType)) {
       move.setMoveType(visible[0][0]);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -2356,14 +2419,69 @@ function MoveForm(props: Shared & { move: MoveProps; tech: boolean }) {
       </div>
       {visible.length === 0 && <p className="notice">Your role cannot record movements. Ask Admin to check the permission matrix.</p>}
 
-      <label className="field">Part
+      {(move.moveType === "issue" || isReturn) && (
+        <label className="field">{isReturn ? "Job this part was issued to" : "Job"}
+          <select className="input big-input" value={move.moveJobId} onChange={(e) => {
+            const jobId = e.target.value;
+            move.setMoveJobId(jobId);
+            if (isReturn) {
+              // A part picked for one job can't be returned from another.
+              const line = jobId
+                ? outstandingOnJob(state, jobId).find((l) => l.partId === move.movePartId)
+                : undefined;
+              if (!line) { move.setMovePartId(""); move.setMoveTo(""); }
+              else if (line.lastIssueFromLocationId) move.setMoveTo(line.lastIssueFromLocationId);
+              move.setMoveQty(1);
+            }
+          }}>
+            <option value="">{isReturn ? "Choose the job first…" : "Choose a job…"}</option>
+            {state.jobs
+              .filter((j) => isReturn || j.status === "open")
+              .map((j) => (
+                <option key={j.id} value={j.id}>
+                  {j.number} — {props.nameOf(state.customers, j.customerId)} {j.note}
+                  {j.status === "done" ? " (finished)" : ""}
+                </option>
+              ))}
+          </select>
+          {isReturn && (
+            <span className="muted small">
+              Returns only reverse parts issued to this job — you can&apos;t return
+              more than is still out on it. Adding new stock? Use Receive into stock.
+            </span>
+          )}
+        </label>
+      )}
+
+      <label className="field">{isReturn ? "Part still out on this job" : "Part"}
         <PartPicker state={state} value={move.movePartId} big={tech}
+          restrictPartIds={isReturn ? returnLines.map((l) => l.partId) : null}
+          placeholder={isReturn && !move.moveJobId
+            ? "Pick the job first…"
+            : isReturn ? "Choose a part still out on this job…" : undefined}
+          emptyText={isReturn
+            ? (move.moveJobId
+              ? "Nothing is still out on this job, so nothing can be returned from it."
+              : "Pick the job first — returns come off a job.")
+            : undefined}
           onChange={(id) => {
             move.setMovePartId(id);
+            if (isReturn) {
+              const line = returnLines.find((l) => l.partId === id);
+              if (line?.lastIssueFromLocationId) move.setMoveTo(line.lastIssueFromLocationId);
+              move.setMoveQty(1);
+              return;
+            }
             const first = state.stock.find((s) => s.partId === id && s.qty > 0);
             if (first && needsFrom) move.setMoveFrom(first.locationId);
           }} />
       </label>
+      {isReturn && part && returnJob && (
+        <p className="muted">
+          {qtyFmt(returnOutstanding)} × {part.partNumber} still out on job {returnJob.number}
+          {" "}— you can return up to {qtyFmt(returnOutstanding)}.
+        </p>
+      )}
       <p className="muted small">
         {tech ? "Tap Scan part in the bottom bar to pick the part by barcode."
           : "Use the Scan part button in the sidebar to pick the part by barcode."}
@@ -2385,7 +2503,10 @@ function MoveForm(props: Shared & { move: MoveProps; tech: boolean }) {
           <input className="input qty-input" type="number" min="0" inputMode="decimal" value={move.moveQty}
             onChange={(e) => move.setMoveQty(Number(e.target.value))} />
           <button className="btn qty-btn" aria-label="Increase quantity"
-            onClick={() => move.setMoveQty(move.moveQty + 1)}>+</button>
+            onClick={() => move.setMoveQty(
+              isReturn && returnOutstanding > 0
+                ? Math.min(returnOutstanding, move.moveQty + 1)
+                : move.moveQty + 1)}>+</button>
         </div>
       </div>
 
@@ -2401,7 +2522,7 @@ function MoveForm(props: Shared & { move: MoveProps; tech: boolean }) {
         </label>
       )}
       {needsTo && (
-        <label className="field">{move.moveType === "transfer" ? "Move part to" : move.moveType === "count" ? "Location you counted" : "Put part into"}
+        <label className="field">{move.moveType === "transfer" ? "Move part to" : move.moveType === "count" ? "Location you counted" : isReturn ? "Put part back into" : "Put part into"}
           <select className="input big-input" value={move.moveTo} onChange={(e) => move.setMoveTo(e.target.value)}>
             <option value="">Choose the location…</option>
             {state.locations.map((l) => (
@@ -2410,17 +2531,6 @@ function MoveForm(props: Shared & { move: MoveProps; tech: boolean }) {
           </select>
         </label>
       )}
-      {(move.moveType === "issue" || move.moveType === "return") && (
-        <label className="field">Job{move.moveType === "return" ? " (optional)" : ""}
-          <select className="input big-input" value={move.moveJobId} onChange={(e) => move.setMoveJobId(e.target.value)}>
-            <option value="">Choose a job…</option>
-            {state.jobs.filter((j) => j.status === "open").map((j) => (
-              <option key={j.id} value={j.id}>{j.number} — {props.nameOf(state.customers, j.customerId)} {j.note}</option>
-            ))}
-          </select>
-        </label>
-      )}
-
       <button className="btn primary huge" disabled={busy || visible.length === 0} onClick={() => {
         setBusy(true);
         void move.doMovement().finally(() => setBusy(false));
@@ -2435,17 +2545,23 @@ function MoveForm(props: Shared & { move: MoveProps; tech: boolean }) {
 }
 
 /** Searchable part picker — a 200-part <select> is unusable on a phone. */
-function PartPicker({ state, value, onChange, placeholder, big }: {
+function PartPicker({ state, value, onChange, placeholder, big, restrictPartIds, emptyText }: {
   state: AppState; value: string; onChange: (id: string) => void;
   placeholder?: string; big?: boolean;
+  /** When set, only these parts can be picked (returns: still out on job). */
+  restrictPartIds?: string[] | null;
+  emptyText?: string;
 }) {
   const selected = state.parts.find((p) => p.id === value);
   const [query, setQuery] = useState("");
   const [open, setOpen] = useState(false);
   const q = query.trim().toLowerCase();
+  const pool = restrictPartIds
+    ? state.parts.filter((p) => restrictPartIds.includes(p.id))
+    : state.parts;
   const results = (q
-    ? state.parts.filter((p) => `${p.partNumber} ${p.barcode} ${p.description}`.toLowerCase().includes(q))
-    : state.parts
+    ? pool.filter((p) => `${p.partNumber} ${p.barcode} ${p.description}`.toLowerCase().includes(q))
+    : pool
   ).slice(0, 12);
   return (
     <span className="picker">
@@ -2469,7 +2585,7 @@ function PartPicker({ state, value, onChange, placeholder, big }: {
               </span>
             </button>
           ))}
-          {results.length === 0 && <span className="picker-item muted">No parts match — use the Scan part button instead.</span>}
+          {results.length === 0 && <span className="picker-item muted">{emptyText ?? "No parts match — use the Scan part button instead."}</span>}
           <button type="button" className="picker-item muted" onClick={() => setOpen(false)}>Close</button>
         </span>
       )}
@@ -2536,7 +2652,7 @@ function PartDetail(props: Shared & { partId: string; onClose: () => void }) {
           )}
         <div className="row">
           {can("receive") && <button className="btn" onClick={() => props.startMove("check_in", part.id)}>Receive into stock</button>}
-          {can("issue") && <button className="btn" onClick={() => props.startMove("return", part.id)}>Return to stock</button>}
+          <span className="muted small">Returning a part? Open its job under Jobs — returns come off that job.</span>
           {can("edit_parts") && (
             <button className="btn" onClick={() => setEditing(!editing)}>{editing ? "Close part editor" : "Edit part"}</button>
           )}
@@ -2557,7 +2673,7 @@ function PartDetail(props: Shared & { partId: string; onClose: () => void }) {
                 <strong>{MOVEMENT_PAST[m.type]}</strong> {qtyFmt(m.qty)}
                 {m.fromLocationId && <> from {props.locCode(m.fromLocationId)}</>}
                 {m.toLocationId && <> to {props.locCode(m.toLocationId)}</>}
-                {m.jobId && <> for {state.jobs.find((j) => j.id === m.jobId)?.number}</>}
+                {m.jobId && <> {m.type === "return" ? "from job" : "for"} {state.jobs.find((j) => j.id === m.jobId)?.number}</>}
                 {" "}· {m.userName} · {new Date(m.createdAt).toLocaleString()}
               </li>
             ))}
@@ -2630,7 +2746,7 @@ function MovementList({ state, locCode, limit }: {
           {state.parts.find((p) => p.id === m.partId)?.partNumber}
           {m.fromLocationId && <> from {locCode(m.fromLocationId)}</>}
           {m.toLocationId && <> to {locCode(m.toLocationId)}</>}
-          {m.jobId && <> for {state.jobs.find((j) => j.id === m.jobId)?.number}</>}
+          {m.jobId && <> {m.type === "return" ? "from job" : "for"} {state.jobs.find((j) => j.id === m.jobId)?.number}</>}
           {" "}· {m.userName} · {new Date(m.createdAt).toLocaleString()}
         </li>
       ))}

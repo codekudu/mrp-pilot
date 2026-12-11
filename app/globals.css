@@ -85,6 +85,10 @@ h3 { font-size: 16px; margin: 14px 0 8px; }
 .tech-card-main.static { cursor: default; }
 .tech-card-main strong { font-size: 19px; }
 .tech-actions { display: flex; gap: 8px; padding: 0 12px 12px; }
+.bottom-nav.four { grid-template-columns: 1fr 1fr 1.2fr 1fr; }
+.outstanding { display: flex; flex-direction: column; gap: 8px; padding: 0 12px 12px; }
+.panel .outstanding { padding: 0 0 4px; }
+.outstanding .btn { min-height: 44px; }
 .tech-actions .btn { flex: 1; min-height: 52px; font-size: 16px; font-weight: 700; }
 .chip-row { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 4px; }
 

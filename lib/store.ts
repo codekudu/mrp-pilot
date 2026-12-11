@@ -1,4 +1,4 @@
-import { AppState, Movement, MovementInput } from "./types";
+import { AppState, Movement, MovementInput, deepClone } from "./types";
 
 /**
  * Demo-mode movement engine. Mirrors the Postgres RPC in supabase/schema.sql
@@ -21,6 +21,44 @@ export function onHand(state: AppState, partId: string): number {
   return state.stock.filter((s) => s.partId === partId).reduce((a, s) => a + s.qty, 0);
 }
 
+/** A part still out on a job: issued to the job minus already returned. */
+export interface OutstandingLine {
+  partId: string;
+  outstanding: number;
+  /** Location the part was most recently issued from — default return bin. */
+  lastIssueFromLocationId: string | null;
+}
+
+/**
+ * Parts that can legitimately be returned from a job. A return is only
+ * ever the reversal of an issue to that same job, so this list (and its
+ * quantities) is the hard cap on returns — in the UI, in demo mode here,
+ * and in the apply_movement RPC in live mode.
+ */
+export function outstandingOnJob(state: AppState, jobId: string): OutstandingLine[] {
+  const byPart = new Map<string, OutstandingLine>();
+  // Movements are newest-first; walk oldest-first so the last issue
+  // location recorded per part is the most recent one.
+  for (const m of [...state.movements].reverse()) {
+    if (m.jobId !== jobId || (m.type !== "issue" && m.type !== "return")) continue;
+    const line = byPart.get(m.partId) ?? {
+      partId: m.partId, outstanding: 0, lastIssueFromLocationId: null,
+    };
+    if (m.type === "issue") {
+      line.outstanding += m.qty;
+      if (m.fromLocationId) line.lastIssueFromLocationId = m.fromLocationId;
+    } else {
+      line.outstanding -= m.qty;
+    }
+    byPart.set(m.partId, line);
+  }
+  return [...byPart.values()].filter((l) => l.outstanding > 0);
+}
+
+export function outstandingQty(state: AppState, jobId: string, partId: string): number {
+  return outstandingOnJob(state, jobId).find((l) => l.partId === partId)?.outstanding ?? 0;
+}
+
 export function applyMovement(state: AppState, input: MovementInput): MovementResult {
   const existing = state.movements.find((m) => m.idempotencyKey === input.idempotencyKey);
   if (existing) return { ok: true, state, movement: existing, duplicate: true };
@@ -41,9 +79,27 @@ export function applyMovement(state: AppState, input: MovementInput): MovementRe
     }
   }
   if (input.type === "issue" && !input.jobId) return { ok: false, error: "Issuing requires a job." };
+  if (input.type === "issue" && !from) return { ok: false, error: "Pick where the part is coming from." };
+  if ((input.type === "check_in" || input.type === "count") && !to) {
+    return { ok: false, error: "Pick the destination location." };
+  }
+  if (input.type === "return") {
+    // A return reverses an issue to a specific job — it is never a way
+    // to add stock. No job, or more than is still out on that job, fails.
+    if (!input.jobId) {
+      return { ok: false, error: "Returns must come from a job — open the job and return the part from there. To add new stock, use Receive into stock." };
+    }
+    const job = state.jobs.find((j) => j.id === input.jobId);
+    if (!job) return { ok: false, error: "Job not found." };
+    if (!to) return { ok: false, error: "Pick the location to put the part back into." };
+    const outstanding = outstandingQty(state, input.jobId, input.partId);
+    if (input.qty > outstanding) {
+      return { ok: false, error: `Only ${outstanding} of this part are still out on job ${job.number}. You can't return more than was issued to that job.` };
+    }
+  }
   if (input.type === "transfer" && (!from || !to || from === to)) return { ok: false, error: "Transfer needs two different locations." };
 
-  const next: AppState = structuredClone(state);
+  const next: AppState = deepClone(state);
   const bump = (locationId: string, delta: number) => {
     const row = next.stock.find((s) => s.partId === input.partId && s.locationId === locationId);
     if (row) row.qty += delta;
@@ -80,7 +136,7 @@ export function applyMovement(state: AppState, input: MovementInput): MovementRe
 export function findPartByCode(state: AppState, code: string) {
   const c = code.trim().toLowerCase();
   return state.parts.find(
-    (p) => p.barcode.toLowerCase() === c || p.partNumber.toLowerCase() === c
+    (p) => (p.barcode ?? "").toLowerCase() === c || (p.partNumber ?? "").toLowerCase() === c
   );
 }
 

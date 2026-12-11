@@ -479,6 +479,8 @@ declare
   v_loc_code text;
   v_perm text;
   v_actor public.memberships;
+  v_job public.jobs;
+  v_outstanding numeric;
 begin
   -- The device session must belong to the business (security boundary).
   if not public.is_member(p_business_id) then
@@ -511,18 +513,60 @@ begin
   if p_qty is null or p_qty <= 0 then
     raise exception 'Quantity must be greater than zero.';
   end if;
+
+  -- Idempotency before the return cap: a retry of an already-recorded
+  -- return must hand back the original row, not fail the cap it used up.
+  if p_idempotency_key is not null then
+    select * into v_existing from public.movements
+    where business_id = p_business_id and idempotency_key = p_idempotency_key;
+    if found then return v_existing; end if;
+  end if;
+
   if p_type = 'issue' and p_job_id is null then
     raise exception 'Issuing requires a job.';
+  end if;
+  if p_type = 'issue' and p_from_location_id is null then
+    raise exception 'Pick where the part is coming from.';
+  end if;
+  if p_type in ('check_in','count') and p_to_location_id is null then
+    raise exception 'Pick the destination location.';
   end if;
   if p_type = 'transfer' and (p_from_location_id is null or p_to_location_id is null
                               or p_from_location_id = p_to_location_id) then
     raise exception 'Transfer needs two different locations.';
   end if;
 
-  if p_idempotency_key is not null then
-    select * into v_existing from public.movements
-    where business_id = p_business_id and idempotency_key = p_idempotency_key;
-    if found then return v_existing; end if;
+  -- A return only ever reverses an issue to a specific job. It is never
+  -- a way to add stock: no job, a job from another business, a part that
+  -- was never issued to that job, or more than is still out on it all
+  -- fail here, whatever the client sent. New stock comes in through
+  -- check_in (receive permission), not return.
+  if p_type = 'return' and p_job_id is null then
+    raise exception 'Returns must come from a job — open the job and return the part from there. To add new stock, use Receive into stock.';
+  end if;
+  if p_type in ('issue','return') then
+    -- Lock the job row so simultaneous issues/returns against the same
+    -- job serialize and the outstanding cap below can't be raced.
+    select * into v_job from public.jobs
+    where id = p_job_id and business_id = p_business_id
+    for update;
+    if not found then
+      raise exception 'Job not found.';
+    end if;
+  end if;
+  if p_type = 'return' then
+    if p_to_location_id is null then
+      raise exception 'Pick the location to put the part back into.';
+    end if;
+    select coalesce(sum(case type when 'issue' then qty when 'return' then -qty else 0 end), 0)
+      into v_outstanding
+    from public.movements
+    where business_id = p_business_id and job_id = p_job_id and part_id = p_part_id
+      and type in ('issue','return');
+    if p_qty > v_outstanding then
+      raise exception 'Only % of this part are still out on job %. You can''t return more than was issued to that job.',
+        trim_scale(v_outstanding), v_job.number;
+    end if;
   end if;
 
   select allow_negative into v_allow_negative
