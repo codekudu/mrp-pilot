@@ -13,20 +13,20 @@ export function deepClone<T>(v: T): T {
 
 export type Permission =
   | "receive" | "issue" | "transfer" | "count"
-  | "edit_parts" | "edit_jobs" | "close_jobs" | "edit_locations"
+  | "edit_parts" | "create_jobs" | "edit_jobs" | "close_jobs" | "edit_locations"
   | "see_costs" | "see_reports" | "manage_settings" | "manage_people";
 
 export const ALL_PERMISSIONS: Permission[] = [
   "receive", "issue", "transfer", "count",
-  "edit_parts", "edit_jobs", "close_jobs", "edit_locations",
+  "edit_parts", "create_jobs", "edit_jobs", "close_jobs", "edit_locations",
   "see_costs", "see_reports", "manage_settings", "manage_people",
 ];
 
 export const DEFAULT_PERMISSIONS: Record<Role, Permission[]> = {
   owner: [...ALL_PERMISSIONS],
   admin: [...ALL_PERMISSIONS],
-  parts: ["receive", "issue", "transfer", "count", "edit_parts", "close_jobs", "edit_locations", "see_costs", "see_reports"],
-  tech: ["issue", "close_jobs"],
+  parts: ["receive", "issue", "transfer", "count", "edit_parts", "create_jobs", "close_jobs", "edit_locations", "see_costs", "see_reports"],
+  tech: ["issue", "create_jobs", "close_jobs"],
 };
 
 export interface Member {
@@ -49,6 +49,8 @@ export interface Part {
 export interface StockRow { partId: string; locationId: string; qty: number }
 export interface Job {
   id: string; number: string; customerId: string; status: "open" | "done"; note: string;
+  /** Who created it (PIN actor snapshot). */
+  createdById?: string | null; createdByName?: string; createdAt?: string | null;
   /** Who closed it out (PIN actor), cleared on reopen. */
   closedById?: string | null; closedByName?: string; closedAt?: string | null;
 }

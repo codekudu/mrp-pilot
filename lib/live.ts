@@ -94,15 +94,20 @@ async function loadPinStatus(
   }
 }
 
-/** Jobs with closed-by columns; falls back to the pre-migration column
- *  set so the app keeps working until migration-tech-close-jobs.sql runs. */
+/** Jobs with created-by/closed-by columns; falls back through the
+ *  pre-migration column sets so the app keeps working until
+ *  migration-tech-create-jobs.sql / migration-tech-close-jobs.sql run. */
 async function loadJobs(sb: SupabaseClient, businessId: string) {
-  const res = await sb.from("jobs")
+  const full = await sb.from("jobs")
+    .select("id, number, customer_id, status, note, created_by_membership_id, created_by_name, created_at, closed_by_membership_id, closed_by_name, closed_at")
+    .eq("business_id", businessId).order("created_at", { ascending: false });
+  if (!full.error) return full;
+  const msg = String((full.error as { message?: string }).message ?? "");
+  if (!/created_by|closed_by|closed_at/.test(msg)) return full;
+  const closedOnly = await sb.from("jobs")
     .select("id, number, customer_id, status, note, closed_by_membership_id, closed_by_name, closed_at")
     .eq("business_id", businessId).order("created_at", { ascending: false });
-  if (!res.error) return res;
-  const msg = String((res.error as { message?: string }).message ?? "");
-  if (!/closed_by|closed_at/.test(msg)) return res;
+  if (!closedOnly.error) return closedOnly;
   return sb.from("jobs").select("id, number, customer_id, status, note")
     .eq("business_id", businessId).order("created_at", { ascending: false });
 }
@@ -175,6 +180,9 @@ export async function loadLiveState(
     customerId: str(j.customer_id),
     status: (j.status as "open" | "done") ?? "open",
     note: str(j.note),
+    createdById: (j.created_by_membership_id as string | null) ?? null,
+    createdByName: str(j.created_by_name),
+    createdAt: (j.created_at as string | null) ?? null,
     closedById: (j.closed_by_membership_id as string | null) ?? null,
     closedByName: str(j.closed_by_name),
     closedAt: (j.closed_at as string | null) ?? null,
@@ -232,6 +240,15 @@ export async function loadLiveState(
   if (!anyCloseJobs && Object.keys(storedPerms).length > 0) {
     for (const r of ["parts", "tech"] as Role[]) {
       if (!permissions[r].includes("close_jobs")) permissions[r] = [...permissions[r], "close_jobs"];
+    }
+  }
+  // Same for create_jobs (techs create jobs by typing/scanning): grant
+  // the new defaults until the migration/settings save persists them.
+  const anyCreateJobs = (Object.keys(permissions) as Role[]).some(
+    (r) => Array.isArray(storedPerms[r]) && (storedPerms[r] as unknown[]).includes("create_jobs"));
+  if (!anyCreateJobs && Object.keys(storedPerms).length > 0) {
+    for (const r of ["admin", "parts", "tech"] as Role[]) {
+      if (!permissions[r].includes("create_jobs")) permissions[r] = [...permissions[r], "create_jobs"];
     }
   }
   permissions.owner = [...ALL_PERMISSIONS];
@@ -297,19 +314,98 @@ export async function liveAddPart(
   }
 }
 
-export async function liveAddJob(
+export interface CreateJobResult {
+  jobId: string;
+  number: string;
+  /** false when the number already existed — jobId is the existing job. */
+  created: boolean;
+  status: "open" | "done";
+  /** true when the pre-migration direct-insert fallback was used. */
+  fallback: boolean;
+}
+
+/**
+ * Create a job as the PIN actor via the create_job RPC: server validates
+ * device membership + actor + create_jobs permission, finds-or-creates
+ * the customer by name inside the RPC (techs have no customers-table
+ * write access), stamps created_by, and returns the existing job
+ * (created=false) instead of erroring when the number already exists.
+ *
+ * Pre-migration fallback: direct insert under the device login (RLS
+ * edit_jobs — the device is normally signed in as owner/admin), with
+ * fallback=true so the UI can tell Stephan to run
+ * migration-tech-create-jobs.sql. The UI still gates on the actor's
+ * create_jobs permission before calling this.
+ */
+export async function liveCreateJob(
   sb: SupabaseClient,
   businessId: string,
-  input: { number: string; customerId: string; note: string },
-): Promise<void> {
-  const { error } = await sb.from("jobs").insert({
+  input: {
+    number: string; customerId: string; customerName: string; note: string;
+    actorMembershipId: string;
+  },
+): Promise<CreateJobResult> {
+  const { data, error } = await sb.rpc("create_job", {
+    p_business_id: businessId,
+    p_number: input.number,
+    p_customer_id: input.customerId || null,
+    p_customer_name: input.customerName || null,
+    p_note: input.note,
+    p_actor_membership_id: input.actorMembershipId,
+  });
+  if (!error) {
+    const r = (data ?? {}) as Record<string, unknown>;
+    return {
+      jobId: str(r.id),
+      number: str(r.number) || input.number,
+      created: r.created === true,
+      status: r.status === "done" ? "done" : "open",
+      fallback: false,
+    };
+  }
+  const msg = String((error as { message?: string }).message ?? "");
+  const code = String((error as { code?: string }).code ?? "");
+  if (code !== "PGRST202" && !/could not find the function/i.test(msg)) throw error;
+
+  // --- Pre-migration fallback (device-login insert).
+  let customerId = input.customerId || null;
+  if (!customerId && input.customerName.trim()) {
+    const name = input.customerName.trim();
+    const { data: existing } = await sb.from("customers")
+      .select("id, name").eq("business_id", businessId);
+    const match = ((existing ?? []) as { id: string; name: string }[])
+      .find((c) => c.name.toLowerCase() === name.toLowerCase());
+    customerId = match?.id
+      ?? await liveAddListOption(sb, businessId, "customers", name).catch(() => null);
+  }
+  const { data: inserted, error: insError } = await sb.from("jobs").insert({
     business_id: businessId,
     number: input.number,
-    customer_id: input.customerId || null,
+    customer_id: customerId,
     status: "open",
     note: input.note,
-  });
-  if (error) throw error;
+  }).select("id, number, status").single();
+  if (!insError) {
+    const r = inserted as { id: string; number: string; status: string };
+    return {
+      jobId: str(r.id), number: str(r.number), created: true,
+      status: r.status === "done" ? "done" : "open", fallback: true,
+    };
+  }
+  // Duplicate number (unique business+number): return the existing job
+  // so the UI can offer to open it instead of dead-ending.
+  const { data: jobs } = await sb.from("jobs")
+    .select("id, number, status").eq("business_id", businessId);
+  const dup = ((jobs ?? []) as { id: string; number: string; status: string }[])
+    .find((j) => j.number.toLowerCase() === input.number.toLowerCase());
+  if (dup) {
+    return {
+      jobId: str(dup.id), number: str(dup.number), created: false,
+      status: dup.status === "done" ? "done" : "open", fallback: true,
+    };
+  }
+  throw new Error(
+    "Creating jobs as a tech needs a one-time database update: run supabase/migration-tech-create-jobs.sql in the Supabase SQL Editor, then try again.");
 }
 
 /** Create a managed-dropdown entry and return its real id (add-new in forms). */

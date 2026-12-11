@@ -73,7 +73,7 @@ export function unroutableMessage(scanned: ScannedCode): string | null {
       return scanned.prefix === "LOC"
         ? `Location ${scanned.value} isn't in the system — check the label, or ask Admin to add that location.`
         : scanned.prefix === "JOB"
-          ? `Job ${scanned.value} isn't in the system — check the label, or ask Admin/Parts to create that job.`
+          ? `Job ${scanned.value} isn't in the system yet — check the label, or ask Admin to allow creating jobs for your role.`
           : `Part ${scanned.value} isn't in the system yet — ask Parts/Admin to add it.`;
     case "ambiguous":
       return `"${scanned.raw}" matches more than one thing (${scanned.matches.join(", ")}). Scan the printed QR label instead so it's clear which one you mean.`;

@@ -6,7 +6,7 @@ import { applyMovement, newIdempotencyKey, onHand, outstandingOnJob, outstanding
 import { jobPayload, locationPayload, parseScannedCode, partPayload, unroutableMessage } from "@/lib/scan";
 import { getSupabase, isSupabaseConfigured, subscribeBusiness, applyMovementRpc, supabaseConfigError } from "@/lib/supabase";
 import {
-  friendlyError, liveAddJob, liveAddListOption, liveAddPart, loadLiveState,
+  friendlyError, liveCreateJob, liveAddListOption, liveAddPart, loadLiveState,
   loadMyMembership, persistStateDiff, LiveContext,
   liveVerifyPin, liveCreatePinUser, liveSetPin, liveClearPin, liveRemoveMember, liveSetJobStatus,
 } from "@/lib/live";
@@ -65,7 +65,8 @@ const PERMISSION_LABEL: Record<Permission, string> = {
   transfer: "Transfer parts between locations",
   count: "Count stock",
   edit_parts: "Add / edit parts",
-  edit_jobs: "Create / edit jobs",
+  create_jobs: "Create new jobs",
+  edit_jobs: "Edit jobs / plan material",
   close_jobs: "Close out / reopen jobs",
   edit_locations: "Add / edit locations",
   see_costs: "See part costs",
@@ -88,13 +89,22 @@ export default function App() {
   const [partFormOpen, setPartFormOpen] = useState(false);
   const [lockMessage, setLockMessage] = useState("");
   const [headerMenuOpen, setHeaderMenuOpen] = useState(false);
+  /** Scan-to-create: a JOB: code (or bare code on the Jobs screen) that
+   *  doesn't exist yet, waiting for confirm in the create-job sheet.
+   *  onCreated routes after creation (open job / fill move-form field). */
+  const [pendingJobCreate, setPendingJobCreate] = useState<{
+    number: string; onCreated?: (job: Job) => void;
+  } | null>(null);
+  // Header menu is a fixed bottom sheet (see globals.css), NOT a dropdown
+  // anchored to the ⋯ button — the anchored version could expand outside
+  // the phone viewport. Closes on backdrop tap / Esc.
   useEffect(() => {
     if (!headerMenuOpen) return;
-    const close = (e: PointerEvent) => {
-      if (!(e.target as HTMLElement).closest(".header-menu-wrap")) setHeaderMenuOpen(false);
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setHeaderMenuOpen(false);
     };
-    document.addEventListener("pointerdown", close);
-    return () => document.removeEventListener("pointerdown", close);
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
   }, [headerMenuOpen]);
 
   // --- Live mode (Supabase env vars set): shared data via Supabase Auth.
@@ -138,6 +148,7 @@ export default function App() {
     setDetailLocationId(null);
     setDetailJobId(null);
     setHeaderMenuOpen(false);
+    setPendingJobCreate(null);
   }, []);
   const lockToRosterRef = useRef(lockToRoster);
   useEffect(() => { lockToRosterRef.current = lockToRoster; }, [lockToRoster]);
@@ -155,15 +166,20 @@ export default function App() {
     if (isSupabaseConfigured) setLiveStatus("login");
   };
 
-  /** Re-read the whole business dataset from the server (server wins). */
-  const refreshLive = useCallback(async () => {
+  /** Re-read the whole business dataset from the server (server wins).
+   *  Returns the fresh state so callers can route to a just-created row. */
+  const refreshLive = useCallback(async (): Promise<AppState | null> => {
     const ctx = liveCtxRef.current;
     const sb = getSupabase();
-    if (!ctx || !sb) return;
+    if (!ctx || !sb) return null;
     try {
-      setStateRaw(await loadLiveState(sb, ctx.businessId));
+      const fresh = await loadLiveState(sb, ctx.businessId);
+      stateRef.current = fresh;
+      setStateRaw(fresh);
+      return fresh;
     } catch (e) {
       say(friendlyError(e));
+      return null;
     }
   }, [say]);
   const refreshLiveRef = useRef(refreshLive);
@@ -331,12 +347,20 @@ export default function App() {
             permissions: (() => {
               if (!parsed.permissions || typeof parsed.permissions !== "object") return seed.permissions;
               const merged = { ...seed.permissions, ...parsed.permissions };
-              // Saved before close_jobs existed: grant new defaults.
-              const any = Object.values(parsed.permissions).some(
+              // Saved before close_jobs/create_jobs existed: grant the
+              // new defaults (once any role carries one, matrix rules).
+              const anyClose = Object.values(parsed.permissions).some(
                 (v) => Array.isArray(v) && v.includes("close_jobs"));
-              if (!any) {
+              if (!anyClose) {
                 for (const r of ["parts", "tech"] as Role[]) {
                   if (!merged[r].includes("close_jobs")) merged[r] = [...merged[r], "close_jobs"];
+                }
+              }
+              const anyCreate = Object.values(parsed.permissions).some(
+                (v) => Array.isArray(v) && v.includes("create_jobs"));
+              if (!anyCreate) {
+                for (const r of ["admin", "parts", "tech"] as Role[]) {
+                  if (!merged[r].includes("create_jobs")) merged[r] = [...merged[r], "create_jobs"];
                 }
               }
               return merged;
@@ -571,6 +595,21 @@ export default function App() {
     setScanning(null);
     const s = stateRef.current;
     const scanned = parseScannedCode(s, code);
+    // Scan-to-create: a JOB: code for a job that doesn't exist yet is
+    // not an error — job codes on paperwork can't all be pre-planned.
+    // Offer to create it (number prefilled) if this role may create jobs.
+    if (scanned.kind === "missing" && scanned.prefix === "JOB") {
+      if ((s.permissions[user?.role ?? "tech"] ?? []).includes("create_jobs")) {
+        setDetailPartId(null); setDetailLocationId(null); setDetailJobId(null);
+        setPendingJobCreate({
+          number: scanned.value,
+          onCreated: (job) => setDetailJobId(job.id),
+        });
+      } else {
+        say(`Job ${scanned.value} isn't in the system yet, and your role can't create jobs — ask Admin to allow "Create new jobs" for your role.`);
+      }
+      return;
+    }
     const problem = unroutableMessage(scanned);
     if (problem) { say(problem); return; }
     if (scanned.kind === "location") {
@@ -625,6 +664,28 @@ export default function App() {
     }
   }, [handleScannedCode]);
 
+  /**
+   * Scan routing while the Jobs screen is open. A JOB: code works as
+   * everywhere (known opens, unknown offers create). A BARE unknown
+   * code here is treated as a job code off the paperwork (no JOB:
+   * prefix printed) and offers create with confirm — everywhere else a
+   * bare unknown code stays part scan-to-add territory. Known parts /
+   * locations still route normally.
+   */
+  const handleJobsScan = useCallback((code: string) => {
+    const s = stateRef.current;
+    const scanned = parseScannedCode(s, code);
+    if (scanned.kind === "unknown"
+      && (s.permissions[user?.role ?? "tech"] ?? []).includes("create_jobs")) {
+      setPendingJobCreate({
+        number: code.trim(),
+        onCreated: (job) => setDetailJobId(job.id),
+      });
+      return;
+    }
+    handleScannedCode(code);
+  }, [handleScannedCode, user]);
+
   /** Close out / reopen a job as the signed-in (PIN) user. Live mode goes
    *  through the actor-validated set_job_status RPC; demo is local. */
   const setJobStatus = useCallback(async (job: Job, status: "open" | "done") => {
@@ -664,6 +725,69 @@ export default function App() {
     });
     say(`Job ${job.number} marked ${verb} by ${user.name}.`);
   }, [applyState, say, user]);
+
+  /**
+   * Create a job as the signed-in (PIN) user — typed in, or from a
+   * scanned job code that doesn't exist yet. Job numbers are arbitrary
+   * shop codes (RO numbers, names): preserved as typed, trimmed, max 64
+   * chars, no control characters. Duplicate number returns the existing
+   * job (created=false) so the UI can offer to open/use it instead of
+   * dead-ending. Live mode goes through the actor-validated create_job
+   * RPC; demo is local with identical rules.
+   */
+  const createJob = useCallback(async (input: {
+    number: string; customerId?: string; customerName?: string; note?: string;
+  }): Promise<{ job: Job; created: boolean; fallback: boolean }> => {
+    if (!user) throw new Error("Sign in with your PIN first.");
+    const number = input.number.trim().replace(/^JOB:/i, "").trim();
+    if (!number) throw new Error("Job number is required — type it or scan the code on the job.");
+    if (number.length > 64) throw new Error("That job number is too long (64 characters max).");
+    // eslint-disable-next-line no-control-regex
+    if (/[\u0000-\u001f\u007f]/.test(number)) {
+      throw new Error("That job number has characters that can't be used — check the code and try again.");
+    }
+    const note = (input.note ?? "").trim().slice(0, 500);
+    const customerName = (input.customerName ?? "").trim().slice(0, 120);
+    const ctx = liveCtxRef.current;
+    const sb = getSupabase();
+    if (ctx && sb) {
+      const result = await liveCreateJob(sb, ctx.businessId, {
+        number, customerId: input.customerId ?? "", customerName, note,
+        actorMembershipId: user.id,
+      });
+      const fresh = await refreshLiveRef.current();
+      const job = (fresh ?? stateRef.current).jobs.find((j) => j.id === result.jobId)
+        ?? (fresh ?? stateRef.current).jobs.find(
+          (j) => j.number.toLowerCase() === result.number.toLowerCase());
+      if (!job) throw new Error(`Job ${result.number} was saved but didn't come back — refresh and check the Jobs list.`);
+      return { job, created: result.created, fallback: result.fallback };
+    }
+    const s = stateRef.current;
+    const existing = s.jobs.find((j) => j.number.toLowerCase() === number.toLowerCase());
+    if (existing) return { job: existing, created: false, fallback: false };
+    let customers = s.customers;
+    let customerId = input.customerId ?? "";
+    if (!customerId && customerName) {
+      const match = customers.find((c) => c.name.toLowerCase() === customerName.toLowerCase());
+      if (match) customerId = match.id;
+      else {
+        customerId = uid("cus");
+        customers = [...customers, { id: customerId, name: customerName }];
+      }
+    }
+    const job: Job = {
+      id: uid("j"), number, customerId, status: "open", note,
+      createdById: user.id, createdByName: user.name,
+      createdAt: new Date().toISOString(),
+    };
+    applyState({ ...s, customers, jobs: [job, ...s.jobs] });
+    return { job, created: true, fallback: false };
+  }, [applyState, user]);
+
+  /** Offer scan-to-create for a job code that doesn't exist yet. */
+  const requestCreateJob = useCallback((number: string, onCreated?: (job: Job) => void) => {
+    setPendingJobCreate({ number, onCreated });
+  }, []);
 
   /** Resolve a dropdown value, creating the entry first if it's add-new. */
   const resolveListOption = useCallback(async (key: ListKey, idOrNew: string, newName: string): Promise<string> => {
@@ -812,6 +936,7 @@ export default function App() {
 
   const shared = {
     state, user, can, nameOf, locCode, say, applyState, openContextScanner, registerScanTarget, setJobStatus,
+    createJob, requestCreateJob, handleJobsScan,
     startMove, setDetailPartId, setDetailLocationId, setDetailJobId, lowStock, inventoryValue, shortages, highRunners,
     live: !!liveCtx, liveCtx, refreshLive, resolveListOption, stateRef,
   };
@@ -845,23 +970,9 @@ export default function App() {
             <span className="show-sm">Switch</span>
           </button>
           {liveCtx && (
-            <div className="header-menu-wrap">
-              <button className="btn header-menu-btn" aria-label="More options"
-                aria-haspopup="menu" aria-expanded={headerMenuOpen}
-                onClick={() => setHeaderMenuOpen((v) => !v)}>⋯</button>
-              {headerMenuOpen && (
-                <div className="header-menu" role="menu">
-                  <button className="header-menu-item" role="menuitem"
-                    onClick={() => { setHeaderMenuOpen(false); safeSignOut(); }}>
-                    Sign this device out
-                  </button>
-                  <p className="header-menu-note">
-                    Ends the business email login on this device. Everyone
-                    will need the owner/admin login again, then their PIN.
-                  </p>
-                </div>
-              )}
-            </div>
+            <button className="btn header-menu-btn" aria-label="More options"
+              aria-haspopup="dialog" aria-expanded={headerMenuOpen}
+              onClick={() => setHeaderMenuOpen(true)}>⋯</button>
           )}
         </div>
       </header>
@@ -903,6 +1014,42 @@ export default function App() {
           onClose={() => setDetailJobId(null)}
         />
       )}
+      {headerMenuOpen && liveCtx && (
+        <div className="menu-backdrop" role="presentation"
+          onClick={() => setHeaderMenuOpen(false)}>
+          <div className="menu-sheet" role="dialog" aria-modal="true" aria-label="More options"
+            onClick={(e) => e.stopPropagation()}>
+            <p className="menu-sheet-title">
+              {user.name} <span className="muted">· {roleLabel(user.role)} · {state.businessName}</span>
+            </p>
+            <button className="menu-sheet-item danger"
+              onClick={() => { setHeaderMenuOpen(false); safeSignOut(); }}>
+              Sign this device out
+            </button>
+            <p className="menu-sheet-note">
+              Ends the business email login on this device. Everyone will
+              need the owner/admin login again, then their PIN. To hand
+              over to the next person, use Switch instead.
+            </p>
+            <button className="menu-sheet-item"
+              onClick={() => setHeaderMenuOpen(false)}>
+              Cancel
+            </button>
+          </div>
+        </div>
+      )}
+      {pendingJobCreate && (
+        <CreateJobSheet
+          {...shared}
+          initialNumber={pendingJobCreate.number}
+          onClose={() => setPendingJobCreate(null)}
+          onCreated={(job) => {
+            const route = pendingJobCreate.onCreated;
+            setPendingJobCreate(null);
+            route?.(job);
+          }}
+        />
+      )}
       {toast && <div className="toast" role="status">{toast}</div>}
       {scanning && <Scanner title={scanning.title} onCode={scanning.onCode} onClose={() => setScanning(null)} />}
     </div>
@@ -918,6 +1065,13 @@ type Shared = {
   openContextScanner: () => void;
   registerScanTarget: (t: { title: string; onCode: (c: string) => void }) => () => void;
   setJobStatus: (job: Job, status: "open" | "done") => Promise<void>;
+  createJob: (input: {
+    number: string; customerId?: string; customerName?: string; note?: string;
+  }) => Promise<{ job: Job; created: boolean; fallback: boolean }>;
+  /** Open the create-job sheet prefilled (scan-to-create). */
+  requestCreateJob: (number: string, onCreated?: (job: Job) => void) => void;
+  /** Jobs-screen scan routing (bare unknown code = job-code create offer). */
+  handleJobsScan: (code: string) => void;
   startMove: (type: MovementType, partId?: string, from?: string, jobId?: string, to?: string) => void;
   setDetailPartId: (id: string | null) => void;
   setDetailLocationId: (id: string | null) => void;
@@ -925,7 +1079,7 @@ type Shared = {
   lowStock: Part[]; inventoryValue: number;
   shortages: { line: AppState["jobLines"][number]; issued: number; stillNeeded: number; have: number; short: number }[];
   highRunners: { part: Part; qty: number }[];
-  live: boolean; liveCtx: LiveContext | null; refreshLive: () => Promise<void>;
+  live: boolean; liveCtx: LiveContext | null; refreshLive: () => Promise<AppState | null>;
   resolveListOption: (key: ListKey, idOrNew: string, newName: string) => Promise<string>;
   stateRef: React.RefObject<AppState>;
 };
@@ -1527,8 +1681,16 @@ function LocationsAdmin(props: Shared) {
 }
 
 function JobsAdmin(props: Shared) {
-  const { state, can, say } = props;
+  const { state, can } = props;
   const [showDone, setShowDone] = useState(false);
+  // Jobs-screen scan context: bare unknown code = job-code create offer.
+  const { registerScanTarget, handleJobsScan } = props;
+  const jobsScanRef = useRef(handleJobsScan);
+  jobsScanRef.current = handleJobsScan;
+  useEffect(() => registerScanTarget({
+    title: "Scan a job code (or part / location)",
+    onCode: (code) => jobsScanRef.current(code),
+  }), [registerScanTarget]);
   const jobs = state.jobs.filter((j) => showDone || j.status === "open");
   return (
     <>
@@ -1538,7 +1700,7 @@ function JobsAdmin(props: Shared) {
           <input type="checkbox" checked={showDone} onChange={(e) => setShowDone(e.target.checked)} /> Show finished jobs
         </label>
       </div>
-      {can("edit_jobs") && <AddJob {...props} />}
+      {can("create_jobs") && <AddJob {...props} />}
       {jobs.length === 0 && <p className="muted">No {showDone ? "" : "open "}jobs.</p>}
       {jobs.map((job) => <JobCard key={job.id} {...props} job={job} />)}
       <p className="muted">Planned material drives the shortage warnings on the dashboard. Issued quantities come from movements, so the audit trail stays the source of truth.</p>
@@ -1562,7 +1724,7 @@ function JobCard(props: Shared & { job: Job }) {
   return (
     <section className="panel">
       <div className="row-between wrap">
-        <h2 className="no-margin">{job.number} <span className="muted">· {props.nameOf(state.customers, job.customerId)} · {job.note} · {job.status === "done" ? "finished" : "open"}{job.status === "done" && job.closedByName ? ` · closed by ${job.closedByName}${job.closedAt ? ` ${new Date(job.closedAt).toLocaleString()}` : ""}` : ""}</span></h2>
+        <h2 className="no-margin">{job.number} <span className="muted">· {props.nameOf(state.customers, job.customerId)} · {job.note} · {job.status === "done" ? "finished" : "open"}{job.createdByName ? ` · created by ${job.createdByName}` : ""}{job.status === "done" && job.closedByName ? ` · closed by ${job.closedByName}${job.closedAt ? ` ${new Date(job.closedAt).toLocaleString()}` : ""}` : ""}</span></h2>
         <div className="row tight">
           {can("see_costs") && <span className="chip">Parts {money2(cost)}</span>}
           {can("issue") && job.status === "open" && (
@@ -1658,51 +1820,162 @@ function JobCard(props: Shared & { job: Job }) {
   );
 }
 
-function AddJob(props: Shared) {
+/**
+ * Create-a-job form, shared by Admin Jobs and Tech Jobs. Job numbers
+ * are free text (RO numbers, names off the paperwork — they can't all
+ * be pre-planned). Customer is optional: pick existing, type a new
+ * name, or leave blank. A duplicate number offers to open the existing
+ * job instead of dead-ending.
+ */
+function AddJob(props: Shared & { tech?: boolean; onCreated?: (job: Job) => void }) {
   const { state, say } = props;
   const [number, setNumber] = useState("");
-  const [customerId, setCustomerId] = useState(state.customers[0]?.id ?? "");
+  const [customerId, setCustomerId] = useState("");
   const [newCustomer, setNewCustomer] = useState("");
   const [note, setNote] = useState("");
   const [busy, setBusy] = useState(false);
+  const duplicate = number.trim()
+    ? state.jobs.find((j) => j.number.toLowerCase() === number.trim().replace(/^JOB:/i, "").trim().toLowerCase())
+    : undefined;
+  const submit = () => {
+    if (!number.trim()) { say("Job number is required — type the code on the job."); return; }
+    setBusy(true);
+    void (async () => {
+      try {
+        const { job, created, fallback } = await props.createJob({
+          number,
+          customerId: customerId === "__new" ? "" : customerId,
+          customerName: customerId === "__new" ? newCustomer : "",
+          note,
+        });
+        setNumber(""); setNote(""); setCustomerId(""); setNewCustomer("");
+        say(created
+          ? `Job ${job.number} created${props.user ? ` by ${props.user.name}` : ""}.`
+            + (fallback ? " Run supabase/migration-tech-create-jobs.sql so tech PINs are recorded as the creator." : "")
+          : `Job ${job.number} already exists — opening it instead.`);
+        if (props.onCreated) props.onCreated(job);
+        else if (!created) props.setDetailJobId(job.id);
+      } catch (e) {
+        say(friendlyError(e));
+      } finally { setBusy(false); }
+    })();
+  };
   return (
     <section className="panel">
       <h2>Create a job</h2>
+      {props.tech && (
+        <p className="muted">
+          Type the job / RO number off the paperwork, or tap <strong>Scan code</strong> in
+          the bottom bar and scan the code on the job — if it isn&apos;t in the
+          system yet, you&apos;ll be offered to create it.
+        </p>
+      )}
       <div className="grid">
-        <label>Job / RO number<input className="input" value={number} onChange={(e) => setNumber(e.target.value)} placeholder="RO-1044" /></label>
-        <DropdownWithAdd label="Customer" options={state.customers} value={customerId}
+        <label>Job / RO number
+          <input className="input big-input" value={number} maxLength={64}
+            onChange={(e) => setNumber(e.target.value)} placeholder="RO-1044" autoComplete="off" />
+        </label>
+        <DropdownWithAdd label="Customer (optional)" options={state.customers} value={customerId}
           onChange={(id, name) => { setCustomerId(id); setNewCustomer(name); }} />
-        <label>Note<input className="input" value={note} onChange={(e) => setNote(e.target.value)} placeholder="Unit / complaint" /></label>
+        <label>Note (optional)<input className="input" value={note} maxLength={500}
+          onChange={(e) => setNote(e.target.value)} placeholder="Unit / complaint" /></label>
       </div>
-      <button className="btn primary" disabled={busy} onClick={() => {
-        if (!number.trim()) { say("Job number is required."); return; }
-        if (state.jobs.some((j) => j.number.toLowerCase() === number.trim().toLowerCase())) {
-          say("That job number already exists."); return;
-        }
-        setBusy(true);
-        void (async () => {
-          try {
-            const custId = await props.resolveListOption("customers", customerId, newCustomer);
-            if (props.live && props.liveCtx) {
-              const sb = getSupabase();
-              if (!sb) throw new Error("Supabase is not configured.");
-              await liveAddJob(sb, props.liveCtx.businessId, { number: number.trim(), customerId: custId, note: note.trim() });
-              await props.refreshLive();
-            } else {
-              props.applyState({
-                ...props.stateRef.current,
-                jobs: [{ id: uid("j"), number: number.trim(), customerId: custId, status: "open", note: note.trim() },
-                  ...props.stateRef.current.jobs],
-              });
-            }
-            setNumber(""); setNote("");
-            say(`Job ${number.trim()} created.`);
-          } catch (e) {
-            say(friendlyError(e));
-          } finally { setBusy(false); }
-        })();
-      }}>{busy ? "Creating job…" : "Create job"}</button>
+      {duplicate && (
+        <p className="notice">
+          Job {duplicate.number} already exists ({duplicate.status === "done" ? "finished" : "open"}).{" "}
+          <button type="button" className="linklike" onClick={() => props.setDetailJobId(duplicate.id)}>
+            Open job {duplicate.number}
+          </button>{" "}
+          instead of creating a second one.
+        </p>
+      )}
+      <button className="btn primary huge" disabled={busy || !!duplicate} onClick={submit}>
+        {busy ? "Creating job…" : "Create job"}
+      </button>
     </section>
+  );
+}
+
+/**
+ * Scan-to-create sheet: a scanned job code that doesn't exist yet.
+ * Number prefilled from the scan (editable), optional customer/note,
+ * confirm creates and routes via onCreated (open the job, or fill the
+ * move form's job field). Duplicate offers the existing job.
+ */
+function CreateJobSheet(props: Shared & {
+  initialNumber: string;
+  onClose: () => void;
+  onCreated: (job: Job) => void;
+}) {
+  const { state, say } = props;
+  const [number, setNumber] = useState(props.initialNumber);
+  const [customerId, setCustomerId] = useState("");
+  const [newCustomer, setNewCustomer] = useState("");
+  const [note, setNote] = useState("");
+  const [busy, setBusy] = useState(false);
+  const duplicate = number.trim()
+    ? state.jobs.find((j) => j.number.toLowerCase() === number.trim().replace(/^JOB:/i, "").trim().toLowerCase())
+    : undefined;
+  const submit = () => {
+    if (!number.trim()) { say("Job number is required."); return; }
+    setBusy(true);
+    void (async () => {
+      try {
+        const { job, created, fallback } = await props.createJob({
+          number,
+          customerId: customerId === "__new" ? "" : customerId,
+          customerName: customerId === "__new" ? newCustomer : "",
+          note,
+        });
+        say(created
+          ? `Job ${job.number} created by ${props.user.name}.`
+            + (fallback ? " Run supabase/migration-tech-create-jobs.sql so tech PINs are recorded as the creator." : "")
+          : `Job ${job.number} already exists — using it.`);
+        props.onCreated(job);
+      } catch (e) {
+        say(friendlyError(e));
+        setBusy(false);
+      }
+    })();
+  };
+  return (
+    <div className="overlay" role="dialog" aria-modal="true" aria-label={`Create job ${props.initialNumber}`}>
+      <div className="sheet">
+        <div className="row-between wrap">
+          <h2 className="no-margin">Create job {number.trim() || props.initialNumber}?</h2>
+          <button className="btn ghost" onClick={props.onClose}>Cancel ✕</button>
+        </div>
+        <p className="muted">
+          That code isn&apos;t in the system yet. Create the job now and keep
+          working — you can issue parts to it straight away.
+        </p>
+        <div className="grid">
+          <label>Job / RO number
+            <input className="input big-input" value={number} maxLength={64}
+              onChange={(e) => setNumber(e.target.value)} autoComplete="off" />
+          </label>
+          <DropdownWithAdd label="Customer (optional)" options={state.customers} value={customerId}
+            onChange={(id, name) => { setCustomerId(id); setNewCustomer(name); }} />
+          <label>Note (optional)<input className="input" value={note} maxLength={500}
+            onChange={(e) => setNote(e.target.value)} placeholder="Unit / complaint" /></label>
+        </div>
+        {duplicate ? (
+          <>
+            <p className="notice">
+              Job {duplicate.number} already exists ({duplicate.status === "done" ? "finished" : "open"}).
+            </p>
+            <button className="btn primary huge" onClick={() => props.onCreated(duplicate)}>
+              Use existing job {duplicate.number}
+            </button>
+          </>
+        ) : (
+          <button className="btn primary huge" disabled={busy} onClick={submit}>
+            {busy ? "Creating job…" : `Create job ${number.trim()}`}
+          </button>
+        )}
+        <button className="btn block" onClick={props.onClose}>Not now</button>
+      </div>
+    </div>
   );
 }
 
@@ -2561,10 +2834,27 @@ function TechJobs(props: Shared) {
   const [labelJobId, setLabelJobId] = useState<string | null>(null);
   const open = state.jobs.filter((j) => j.status === "open");
   const finished = state.jobs.filter((j) => j.status === "done").slice(0, 10);
+  // Jobs-screen scan context: scanning the code on a job that isn't in
+  // the system yet (JOB: label or bare paperwork code) offers to
+  // create it — job codes can't all be pre-planned.
+  const { registerScanTarget, handleJobsScan } = props;
+  const jobsScanRef = useRef(handleJobsScan);
+  jobsScanRef.current = handleJobsScan;
+  useEffect(() => registerScanTarget({
+    title: "Scan the code on the job",
+    onCode: (code) => jobsScanRef.current(code),
+  }), [registerScanTarget]);
   return (
     <>
       <h1>Open jobs</h1>
-      {open.length === 0 && <p className="muted">No open jobs. Ask Admin/Parts to create one.</p>}
+      {can("create_jobs") && <AddJob {...props} tech />}
+      {open.length === 0 && (
+        <p className="muted">
+          No open jobs.{can("create_jobs")
+            ? " Create one above by typing the number, or scan the code on the job."
+            : " Ask Admin to create one, or to allow creating jobs for your role."}
+        </p>
+      )}
       <div className="tech-cards">
         {open.map((job) => {
           const lines = state.jobLines.filter((l) => l.jobId === job.id);
@@ -2572,7 +2862,7 @@ function TechJobs(props: Shared) {
             <article key={job.id} className="tech-card">
               <div className="tech-card-main static">
                 <strong>{job.number}</strong>
-                <span>{props.nameOf(state.customers, job.customerId)} · {job.note}</span>
+                <span>{props.nameOf(state.customers, job.customerId)} · {job.note}{job.createdByName ? ` · created by ${job.createdByName}` : ""}</span>
                 {lines.length > 0 && (
                   <span className="muted">
                     Planned: {lines.map((l) =>
@@ -2667,8 +2957,14 @@ function MoveForm(props: Shared & { move: MoveProps; tech: boolean }) {
   const { registerScanTarget } = props;
   const moveRef = useRef(move);
   moveRef.current = move;
-  const scanCtxRef = useRef({ state: props.state, say: props.say });
-  scanCtxRef.current = { state: props.state, say: props.say };
+  const scanCtxRef = useRef({
+    state: props.state, say: props.say,
+    canCreateJobs: props.can("create_jobs"), requestCreateJob: props.requestCreateJob,
+  });
+  scanCtxRef.current = {
+    state: props.state, say: props.say,
+    canCreateJobs: props.can("create_jobs"), requestCreateJob: props.requestCreateJob,
+  };
   const [scanStatus, setScanStatus] = useState("");
   /** Transfer with both ends set: a rescan replaces the end scanned last. */
   const lastLocFieldRef = useRef<"from" | "to">("to");
@@ -2677,11 +2973,31 @@ function MoveForm(props: Shared & { move: MoveProps; tech: boolean }) {
   useEffect(() => registerScanTarget({
     title: "Scan part, location or job code",
     onCode: (code) => {
-      const { state: s, say } = scanCtxRef.current;
+      const { state: s, say, canCreateJobs, requestCreateJob } = scanCtxRef.current;
       const mv = moveRef.current;
       const type = mv.moveType;
       const note = (msg: string) => { setScanStatus(msg); say(msg); };
       const scanned = parseScannedCode(s, code);
+      // Scan-to-create in the move form: an unknown JOB: code while
+      // issuing offers to create that job and fill this form's job
+      // field. A return can't go to a brand-new job (nothing was
+      // issued to it), and other moves don't need a job.
+      if (scanned.kind === "missing" && scanned.prefix === "JOB") {
+        if (type === "return") {
+          note(`Job ${scanned.value} isn't in the system, so nothing was issued to it — a return must come off the job the part was issued to.`);
+        } else if (type !== "issue") {
+          note(`That's job ${scanned.value} — this move doesn't need a job. Scan the part or a location label.`);
+        } else if (!canCreateJobs) {
+          note(`Job ${scanned.value} isn't in the system yet, and your role can't create jobs — ask Admin to allow "Create new jobs" for your role.`);
+        } else {
+          note(`Job ${scanned.value} isn't in the system yet — create it to issue to it.`);
+          requestCreateJob(scanned.value, (job) => {
+            mv.setMoveJobId(job.id);
+            setScanStatus(`Job set to ${job.number}.`);
+          });
+        }
+        return;
+      }
       const problem = unroutableMessage(scanned);
       if (problem) { note(problem); return; }
 
@@ -2866,12 +3182,17 @@ function MoveForm(props: Shared & { move: MoveProps; tech: boolean }) {
                 </option>
               ))}
           </select>
-          {isReturn && (
+          {isReturn ? (
             <span className="muted small">
               Returns only reverse parts issued to this job — you can&apos;t return
               more than is still out on it. Adding new stock? Use Receive into stock.
             </span>
-          )}
+          ) : can("create_jobs") ? (
+            <span className="muted small">
+              Job not listed? Scan the code on the job with <strong>Scan code</strong> —
+              if it isn&apos;t in the system yet, you can create it on the spot.
+            </span>
+          ) : null}
         </label>
       )}
 

@@ -46,20 +46,31 @@ h3 { font-size: 16px; margin: 14px 0 8px; }
 .badge.live { background: #dcfce7; color: #166534; }
 .header-actions { display: flex; align-items: center; gap: 8px; flex: 0 0 auto; }
 .header-switch { min-height: 44px; font-weight: 700; white-space: nowrap; }
-.header-menu-wrap { position: relative; }
 .header-menu-btn { min-width: 44px; min-height: 44px; font-size: 20px; line-height: 1; padding: 6px 10px; }
-.header-menu {
-  position: absolute; right: 0; top: calc(100% + 6px); z-index: 55;
-  width: min(280px, 86vw); background: #fff; border: 1px solid #e7e5e4;
-  border-radius: 14px; box-shadow: 0 12px 32px rgba(0,0,0,.18); padding: 8px;
+/* Header ⋯ menu: fixed bottom sheet, never anchored to the button —
+   the old absolute dropdown could expand outside the phone viewport.
+   Inset from both edges with a max-width, so it is fully in view at
+   360px and on desktop alike; safe-area padding for notched phones. */
+.menu-backdrop {
+  position: fixed; inset: 0; z-index: 58; background: rgba(0,0,0,.45);
+  display: flex; align-items: flex-end; justify-content: center;
 }
-.header-menu-item {
-  display: flex; width: 100%; text-align: left; border: 0; background: transparent;
-  font: inherit; font-size: 16px; font-weight: 600; cursor: pointer;
-  padding: 12px; border-radius: 10px; min-height: 48px; align-items: center;
+.menu-sheet {
+  width: min(480px, calc(100vw - 24px)); margin: 0 12px calc(12px + env(safe-area-inset-bottom));
+  background: #fff; border-radius: 18px; padding: 14px;
+  box-shadow: 0 16px 40px rgba(0,0,0,.28);
+  max-height: calc(100dvh - 48px); overflow-y: auto;
 }
-.header-menu-item:hover, .header-menu-item:active { background: #fef2f2; color: #b91c1c; }
-.header-menu-note { margin: 2px 12px 8px; font-size: 13px; color: #78716c; }
+.menu-sheet-title { margin: 2px 6px 10px; font-size: 17px; font-weight: 800; overflow-wrap: anywhere; }
+.menu-sheet-item {
+  display: flex; width: 100%; text-align: left; border: 0; background: #f5f5f4;
+  font: inherit; font-size: 16px; font-weight: 700; cursor: pointer;
+  padding: 14px; border-radius: 12px; min-height: 52px; align-items: center;
+  margin-top: 8px;
+}
+.menu-sheet-item.danger { color: #b91c1c; }
+.menu-sheet-item:hover, .menu-sheet-item:active { background: #e7e5e4; }
+.menu-sheet-note { margin: 10px 6px 2px; font-size: 13.5px; color: #78716c; line-height: 1.45; }
 .show-sm { display: none; }
 .segmented { display: inline-flex; border: 1px solid #d6d3d1; border-radius: 999px; overflow: hidden; }
 .seg { border: 0; background: #fff; padding: 9px 16px; font-size: 14px; font-weight: 600; cursor: pointer; min-height: 44px; }

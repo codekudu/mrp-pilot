@@ -38,7 +38,7 @@ Phones / tablets / desktop (PWA, installable)
   just the UI). Adding new stock is **Receive into stock**, Parts/Admin
   by default. Techs always land
   here; owner/admin/parts switch with the Admin/Tech toggle in the header.
-  Techs default to issue/return-from-job + closing out jobs — tick
+  Techs default to issue/return-from-job + creating and closing out jobs — tick
   **Transfer parts between locations** for the tech role in
   Settings → Permission matrix if they should transfer between locations;
   untick **Close out / reopen jobs** there if techs should not close jobs.
@@ -69,7 +69,16 @@ job, a part code opens the part, and an unknown bare barcode starts
 scan-to-add (edit-parts roles). Bare codes are a fallback: an exact
 location code / job number / part number routes if it matches only one
 kind of thing; a code matching more than one is not guessed — scan the
-printed QR label. Old bin labels encoding the bare part number still
+printed QR label. A `JOB:` code for a job that doesn't exist yet is not
+an error: roles with **Create new jobs** (default on for every role,
+including tech) are offered to create it on the spot, number prefilled —
+job codes on paperwork can't all be pre-planned. Same offer in the move
+form while issuing (creates and fills the job field; a return can't go
+to a brand-new job). On the Jobs screen, a bare unknown code is also
+treated as a job code and offered for creation with confirm; everywhere
+else a bare unknown code stays part scan-to-add. Techs can also type a
+job in on Tech → Jobs (**Create a job**, customer/note optional).
+Duplicate numbers offer to open/use the existing job. Old bin labels encoding the bare part number still
 work. Labels print from Admin → Locations (single label per location or
 **Print all location labels** sheet), from each job card (**Print job
 label**), and from part detail (bin label). With the add/edit part form
@@ -182,7 +191,7 @@ PIN user managed in the app:
    admin/owner PINs land in Admin view. Every movement is stamped with
    the PIN actor and validated against their role in the database.
 5. Roles: `owner` / `admin` (full), `parts` (receive/count/edit parts),
-   `tech` (issue, return from jobs, close out jobs; tick **transfer** in Settings →
+   `tech` (issue, return from jobs, create + close out jobs; tick **transfer** in Settings →
    Permission matrix if techs should transfer, untick **Close out / reopen
    jobs** if they should not close jobs). Admins can rename, re-role,
    deactivate, reset/clear PINs, and remove users in Settings → People.
@@ -191,7 +200,7 @@ PIN user managed in the app:
 6. Each phone/tablet: open the URL → **Add to Home Screen** (installs
    the PWA), allow camera. Sign the device in once with the owner/admin
    email; after that it's PIN switching only. **Sign this device out**
-   (header ⋯ menu / lock screen) ends the email session.
+   (header ⋯ bottom-sheet menu / lock screen) ends the email session.
 
 PIN security model: PINs are bcrypt-hashed in `pin_credentials`, a table
 with no client privileges — hashes never reach the browser. Verification
@@ -304,7 +313,19 @@ movements with a reason — history is never rewritten.
   15 idle minutes locks to the roster with a plain message, warning at
   ~14 minutes. Deactivated/removed actors lock on next load. Header
   always shows the signed-in user's name + role (avatar initials,
-  business name, LIVE/DEMO badge, Switch, ⋯ menu for device sign-out).
+  business name, LIVE/DEMO badge, Switch, ⋯ bottom-sheet menu for device
+  sign-out — a fixed sheet inset from both screen edges, so it is fully
+  in view on phones; backdrop tap / Esc / Cancel closes it).
+- **Techs create jobs**: type the number on Tech → Jobs, or scan the code
+  on the job (`JOB:` label anywhere, bare paperwork code on the Jobs
+  screen, or while issuing in the move form) and confirm the
+  scan-to-create sheet. Gated by **Create new jobs** (default on for
+  every role; untick per role in Settings → Permission matrix — editing
+  job details/planning material stays **Edit jobs**). Live mode validates
+  the PIN actor in the `create_job` RPC and stamps who created it;
+  duplicate numbers return the existing job. Existing projects: run
+  `supabase/migration-tech-create-jobs.sql` once (until then creating
+  falls back to the device login and the app says so).
 - **Demo mode**: with no env vars, the app runs on seeded local data,
   labeled DEMO, with the same PIN persistence + inactivity lock.
 
@@ -335,7 +356,9 @@ supabase/       schema.sql (tables, RLS, apply_movement + PIN RPCs),
                 projects), migration-tech-close-jobs.sql (one-time
                 tech job close-out upgrade),
                 migration-return-requires-job.sql (one-time
-                return-loophole fix), seed-example.sql (first
+                return-loophole fix), migration-tech-create-jobs.sql
+                (one-time tech job-creation upgrade),
+                seed-example.sql (first
                 business + owner),
                 realtime.sql (one-time Realtime enable for pre-Dec-11
                 projects), fix-grants.sql (older projects)
