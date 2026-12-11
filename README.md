@@ -49,13 +49,34 @@ Phones / tablets / desktop (PWA, installable)
 status; reads QR, Data Matrix, PDF417, Aztec, Code 128/39/93, UPC/EAN,
 ITF and Codabar (native BarcodeDetector on Chrome/Android, ZXing
 elsewhere), torch toggle where supported, beep/vibration on a read,
-photo-of-label fallback and manual entry. There is ONE Scan button per
-view (tech bottom bar / admin sidebar) and it is context-aware: with the
-move form open it picks the part being moved (job stays set when issuing
-from a job); with the add/edit part form open it fills the barcode field;
-anywhere else it finds/opens the part, or starts scan-to-add for an
-unknown code. The only extra scan button is inside the part-detail
-overlay's edit form, which covers the footer/sidebar. Buttons use plain shop
+photo-of-label fallback and manual entry. There is ONE **Scan code**
+button per view (tech bottom bar / admin sidebar) and it is context-aware.
+
+**Scan-driven moves:** printed QR labels carry a type prefix —
+`LOC:<location code>` on every bin/shelf/truck, `PART:<part number>` on
+part bin labels, and optionally `JOB:<job number>` on job paperwork
+(supplier barcodes stay bare). With the move form open, scanning fills
+whichever field the code belongs to, in any order: part barcode/label →
+part, location label → take-from / put-into (transfer: first location
+scan = take-from, second = move-to; rescanning replaces the end scanned
+last and says so), job label → job (issue/return). A progress checklist
+shows what's filled and what's still needed, with a **Scan next code**
+button, so a move is scan-scan-scan, set quantity, confirm. Scanning a
+location with none of the selected part warns instead of silently
+switching. List pickers remain for every field. Anywhere else, scanning
+a location label opens that location's stock, a job label opens that
+job, a part code opens the part, and an unknown bare barcode starts
+scan-to-add (edit-parts roles). Bare codes are a fallback: an exact
+location code / job number / part number routes if it matches only one
+kind of thing; a code matching more than one is not guessed — scan the
+printed QR label. Old bin labels encoding the bare part number still
+work. Labels print from Admin → Locations (single label per location or
+**Print all location labels** sheet), from each job card (**Print job
+label**), and from part detail (bin label). With the add/edit part form
+open, scanning fills the barcode field, and a location label sets the
+starting location. The only extra scan buttons are **Scan next code**
+inside an in-progress move and one inside the part-detail overlay's
+edit form, which covers the footer/sidebar. Buttons use plain shop
 language ("Issue part to job", "Receive part into stock", "Return part
 to stock") — movement history uses the matching past tense.
 
@@ -181,7 +202,8 @@ switch between users and sign devices out when they leave the shop.
 
 ### 4. Load the shop's data
 - **Locations first**: create bins/shelves/trucks (code like `BIN-C1`),
-  print QR labels of the part number / location code for the bins.
+  then Admin → Locations → **Print all location labels** and stick a
+  `LOC:` QR label on every bin/shelf/truck.
 - **Parts CSV import format** (import screen is stubbed — see below; today
   load via scan-to-add or SQL): one row per part-location opening balance:
   ```csv
@@ -278,7 +300,7 @@ movements with a reason — history is never rewritten.
 - **Idle auto-lock**: PIN switching + manual Switch/lock exist; an
   inactivity timer that auto-locks to the roster is not built yet.
 - CSV import screen with validation preview (format specified above).
-- Bin-label QR print sheet; part photos.
+- Part photos. (Location/job/part QR labels and the all-locations print sheet are done.)
 - Idle auto-lock timer, device list/revoke.
 - Offline scan queue (Phase 1.5 if bay Wi-Fi is weak).
 - Sentry error logging + uptime check; nightly export job.
