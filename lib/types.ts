@@ -1,0 +1,55 @@
+export type Role = "owner" | "admin" | "parts" | "tech";
+
+export type Permission =
+  | "receive" | "issue" | "transfer" | "count"
+  | "edit_parts" | "edit_jobs" | "edit_locations"
+  | "see_costs" | "see_reports" | "manage_settings" | "manage_people";
+
+export const ALL_PERMISSIONS: Permission[] = [
+  "receive", "issue", "transfer", "count",
+  "edit_parts", "edit_jobs", "edit_locations",
+  "see_costs", "see_reports", "manage_settings", "manage_people",
+];
+
+export const DEFAULT_PERMISSIONS: Record<Role, Permission[]> = {
+  owner: [...ALL_PERMISSIONS],
+  admin: [...ALL_PERMISSIONS],
+  parts: ["receive", "issue", "transfer", "count", "edit_parts", "edit_locations", "see_costs", "see_reports"],
+  tech: ["issue"],
+};
+
+export interface Member { id: string; name: string; role: Role; pin: string; active: boolean }
+export interface ListOption { id: string; name: string }
+export interface Location { id: string; code: string; name: string }
+export interface Part {
+  id: string; partNumber: string; barcode: string; description: string;
+  categoryId: string; unitId: string; supplierId: string;
+  cost: number; reorderPoint: number; leadTimeDays: number;
+}
+export interface StockRow { partId: string; locationId: string; qty: number }
+export interface Job { id: string; number: string; customerId: string; status: "open" | "done"; note: string }
+export type MovementType = "check_in" | "issue" | "return" | "transfer" | "count";
+export interface Movement {
+  id: string; type: MovementType; partId: string; qty: number;
+  fromLocationId: string | null; toLocationId: string | null;
+  jobId: string | null; userId: string; userName: string;
+  idempotencyKey: string; createdAt: string; note: string;
+}
+
+export interface AppState {
+  businessName: string;
+  members: Member[];
+  categories: ListOption[]; units: ListOption[]; suppliers: ListOption[]; customers: ListOption[];
+  locations: Location[]; parts: Part[]; stock: StockRow[]; jobs: Job[]; movements: Movement[];
+  permissions: Record<Role, Permission[]>;
+  allowNegative: boolean;
+  defaultCategoryId: string; defaultUnitId: string;
+}
+
+export interface MovementInput {
+  type: MovementType; partId: string; qty: number;
+  fromLocationId?: string | null; toLocationId?: string | null;
+  jobId?: string | null; userId: string; userName: string;
+  idempotencyKey: string; note?: string;
+  /** For type=count: qty is the counted on-hand at toLocationId. */
+}
