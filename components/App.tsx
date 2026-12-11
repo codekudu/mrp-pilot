@@ -7,6 +7,7 @@ import { getSupabase, isSupabaseConfigured, subscribeBusiness, applyMovementRpc,
 import {
   friendlyError, liveAddJob, liveAddListOption, liveAddPart, loadLiveState,
   loadMyMembership, persistStateDiff, LiveContext,
+  liveVerifyPin, liveCreatePinUser, liveSetPin, liveClearPin, liveRemoveMember,
 } from "@/lib/live";
 import {
   ALL_PERMISSIONS, AppState, DEFAULT_PERMISSIONS, Job, ListOption, Location,
@@ -110,7 +111,7 @@ export default function App() {
     }
     let cancelled = false;
     let loadingFor: string | null = null;
-    async function handleSession(sessionUserId: string | null) {
+    async function handleSession(sessionUserId: string | null, freshLogin = false) {
       if (!sessionUserId) {
         loadingFor = null;
         liveCtxRef.current = null;
@@ -119,7 +120,7 @@ export default function App() {
         setLiveStatus("login");
         return;
       }
-      if (loadingFor === sessionUserId || liveCtxRef.current?.member.id === sessionUserId) return;
+      if (loadingFor === sessionUserId || liveCtxRef.current?.authUserId === sessionUserId) return;
       loadingFor = sessionUserId;
       setLiveStatus("loading");
       try {
@@ -131,12 +132,25 @@ export default function App() {
           setLiveStatus("no-business");
           return;
         }
+        const loaded = await loadLiveState(sb!, ctx.businessId);
+        if (cancelled) return;
+        // Roster row for the device login (hasPin etc. from server truth).
+        const authMember = loaded.members.find((m) => m.id === ctx.member.id) ?? ctx.member;
+        ctx.member = authMember;
         liveCtxRef.current = ctx;
         setLiveCtx(ctx);
-        setUser(ctx.member);
-        setScreen(ctx.member.role === "tech" ? "find" : "dashboard");
-        setStateRaw(await loadLiveState(sb!, ctx.businessId));
-        if (cancelled) return;
+        setStateRaw(loaded);
+        // Shared-device model: a fresh email login enters as that person
+        // (they just proved the password). A restored session, or any
+        // later lock/switch, goes through the PIN roster — unless nobody
+        // has a PIN yet (bootstrap: owner must get in to set PINs up).
+        const anyPin = loaded.members.some((m) => m.active && m.hasPin);
+        if (freshLogin || !anyPin) {
+          setUser(authMember);
+          setScreen(authMember.role === "tech" ? "find" : "dashboard");
+        } else {
+          setUser(null);
+        }
         setLiveStatus("ready");
       } catch (e) {
         if (cancelled) return;
@@ -158,8 +172,8 @@ export default function App() {
       });
     let listener: { subscription: { unsubscribe: () => void } } | null = null;
     try {
-      listener = sb.auth.onAuthStateChange((_event, session) => {
-        void handleSession(session?.user.id ?? null).catch((e: unknown) => {
+      listener = sb.auth.onAuthStateChange((event, session) => {
+        void handleSession(session?.user.id ?? null, event === "SIGNED_IN").catch((e: unknown) => {
           if (!cancelled) { setLiveError(friendlyError(e)); setLiveStatus("error"); }
         });
       }).data;
@@ -225,6 +239,19 @@ export default function App() {
     }
   }, [state, hydrated]);
 
+
+  // Actor follows roster truth (role/name/PIN changes, deactivation).
+  useEffect(() => {
+    if (!user) return;
+    const fresh = state.members.find((m) => m.id === user.id);
+    if (!fresh || !fresh.active) { setUser(null); return; }
+    if (fresh.name !== user.name || fresh.role !== user.role || fresh.hasPin !== user.hasPin) {
+      setUser(fresh);
+      if (fresh.role === "tech" && user.role !== "tech") setScreen("find");
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [state.members]);
+
   const can = useCallback(
     (p: Permission) => !!user && (state.permissions[user.role] ?? []).includes(p),
     [state.permissions, user],
@@ -286,6 +313,7 @@ export default function App() {
           businessId: liveCtx.businessId, type: moveType, partId: movePartId, qty: moveQty,
           fromLocationId: from, toLocationId: to, jobId,
           idempotencyKey: newIdempotencyKey(),
+          actorMembershipId: user.id,
         });
         say(`${label} recorded for ${user.name}.`);
         await refreshLive();
@@ -448,10 +476,26 @@ export default function App() {
 
   if (!user) {
     return (
-      <PinLogin state={state} onLogin={(m) => {
-        setUser(m);
-        setScreen(m.role === "tech" ? "find" : "dashboard");
-      }} />
+      <PinLogin
+        state={state}
+        live={!!liveCtx}
+        authMember={liveCtx?.member ?? null}
+        onLogin={(m) => {
+          setUser(m);
+          setScreen(m.role === "tech" ? "find" : "dashboard");
+          setDetailPartId(null);
+        }}
+        onVerifyPin={liveCtx ? async (m, pin) => {
+          const sb = getSupabase();
+          if (!sb) return { ok: false, error: "Supabase client unavailable." };
+          try {
+            return await liveVerifyPin(sb, liveCtx.businessId, m.id, pin);
+          } catch (e) {
+            return { ok: false, error: friendlyError(e) };
+          }
+        } : undefined}
+        onSignOutDevice={liveCtx ? safeSignOut : undefined}
+      />
     );
   }
 
@@ -478,9 +522,13 @@ export default function App() {
             </div>
           )}
           <span className="muted user-chip">{user.name} · {user.role}</span>
-          <button className="btn ghost" onClick={() => { if (liveCtx) safeSignOut(); else setUser(null); }}>
-            {liveCtx ? "Sign out" : "Switch / lock"}
+          <button className="btn ghost" onClick={() => { setUser(null); setDetailPartId(null); }}>
+            Switch / lock
           </button>
+          {liveCtx && (
+            <button className="btn ghost" title="Sign this device out of the business login"
+              onClick={safeSignOut}>Sign out device</button>
+          )}
         </div>
       </header>
 
@@ -856,7 +904,7 @@ function PartForm(props: Shared & {
         await liveAddPart(sb, props.liveCtx.businessId, {
           ...fields, openingQty: Number(form.openingQty) || 0,
           openingLocationId: form.openingLocationId,
-        });
+        }, props.user.id);
         say(`Part ${fields.partNumber} added${form.openingQty ? ` with ${form.openingQty} opening stock` : ""}.`);
         await props.refreshLive();
       } else {
@@ -1484,43 +1532,7 @@ function Settings(props: Shared) {
         </p>
       </section>
 
-      {can("manage_people") && (
-        <section className="panel" id="settings-people">
-          <h2>People &amp; roles</h2>
-          <ul className="list">
-            {state.members.map((m) => {
-              const owners = state.members.filter((x) => x.role === "owner" && x.active);
-              const lastOwner = m.role === "owner" && m.active && owners.length <= 1;
-              return (
-                <li key={m.id} className="row-between wrap">
-                  <span>
-                    <strong>{m.name}</strong>
-                    {!props.live && <span className="muted"> · PIN {m.pin}</span>}
-                    {!m.active && <span className="chip">inactive</span>}
-                  </span>
-                  <span className="row tight">
-                    <select className="input slim" value={m.role} disabled={lastOwner} aria-label={`Role for ${m.name}`}
-                      onChange={(e) => {
-                        const role = e.target.value as Role;
-                        props.applyState({ ...state, members: state.members.map((x) => x.id === m.id ? { ...x, role } : x) });
-                        say(`${m.name} is now ${role}.`);
-                      }}>
-                      {(["owner", "admin", "parts", "tech"] as Role[]).map((r) => <option key={r} value={r}>{r}</option>)}
-                    </select>
-                    <button className="btn small" disabled={lastOwner || m.id === props.user.id} title={m.id === props.user.id ? "You cannot deactivate yourself" : undefined} onClick={() => {
-                      props.applyState({ ...state, members: state.members.map((x) => x.id === m.id ? { ...x, active: !x.active } : x) });
-                      say(`${m.name} ${m.active ? "deactivated" : "reactivated"}.`);
-                    }}>{m.active ? "Deactivate" : "Reactivate"}</button>
-                  </span>
-                </li>
-              );
-            })}
-          </ul>
-          <p className="muted">{props.live
-            ? "Invite by email via Supabase Auth (Dashboard → Authentication → Users → Invite user), then add the membership row — README step 3. No PIN fast-switch in live mode yet; everyone signs in with their own email. The last active owner cannot be demoted or deactivated."
-            : "Demo PINs are shown for click-through. Live mode uses email login per person, no PIN fast-switch yet."}</p>
-        </section>
-      )}
+      {can("manage_people") && <PeopleManager {...props} />}
 
       <section className="panel" id="settings-permissions">
         <div className="row-between wrap">
@@ -1600,10 +1612,16 @@ function Settings(props: Shared) {
         <details>
           <summary>Security &amp; about this prototype</summary>
           <p className="muted">
-            Live mode: email login per person, Row-Level Security per business
-            and role, immutable movement audit trail, stock writable only
-            through the transactional RPC. Demo mode simulates sign-in on-device
-            with visible PINs — never use demo mode for real shop data.
+            Live mode: one owner/admin email login signs the device in; each
+            person then switches with a PIN (bcrypt-hashed in the database,
+            verified server-side with lockout after 5 wrong tries — hashes
+            never reach the browser). Movements are stamped with the PIN
+            actor and validated against their role in the database. The
+            email login is the security boundary: anyone holding an unlocked
+            device session could bypass PINs via the API, so lock/switch
+            between users and sign the device out when it leaves the shop.
+            Demo mode simulates PINs on-device with visible PINs — never use
+            demo mode for real shop data.
           </p>
         </details>
       </section>
@@ -1637,6 +1655,214 @@ function Settings(props: Shared) {
     </>
   );
 }
+
+/** Settings → People: add/remove users + PINs. Live mode goes through
+ *  security-definer RPCs (hashes never reach the browser); demo mode is
+ *  local state with visible PINs. */
+function PeopleManager(props: Shared) {
+  const { state, say } = props;
+  const [busy, setBusy] = useState(false);
+  const [addForm, setAddForm] = useState({ name: "", role: "tech" as Role, pin: "" });
+  const [pinInputs, setPinInputs] = useState<Record<string, string>>({});
+  const owners = state.members.filter((x) => x.role === "owner" && x.active);
+  const actorIsOwner = props.user.role === "owner";
+
+  async function run(fn: () => Promise<void>, done: string) {
+    if (busy) return;
+    setBusy(true);
+    try {
+      await fn();
+      say(done);
+      if (props.live) await props.refreshLive();
+    } catch (e) {
+      say(friendlyError(e));
+      if (props.live) await props.refreshLive();
+    } finally {
+      setBusy(false);
+    }
+  }
+  const sb = () => {
+    const c = getSupabase();
+    if (!c || !props.liveCtx) throw new Error("Supabase is not configured.");
+    return { c, businessId: props.liveCtx.businessId };
+  };
+  const validPin = (pin: string) => /^[0-9]{4,8}$/.test(pin);
+
+  async function addUser() {
+    const name = addForm.name.trim();
+    if (!name) { say("Name is required."); return; }
+    if (!validPin(addForm.pin)) { say("PIN must be 4 to 8 digits."); return; }
+    if (addForm.role === "owner" && !actorIsOwner) { say("Only an owner can add another owner."); return; }
+    if (props.live) {
+      await run(async () => {
+        const { c, businessId } = sb();
+        await liveCreatePinUser(c, businessId, { name, role: addForm.role, pin: addForm.pin });
+      }, `${name} added (${addForm.role}) — they can now PIN-switch on this device.`);
+    } else {
+      props.applyState({
+        ...state,
+        members: [...state.members, {
+          id: uid("m"), name, role: addForm.role, pin: addForm.pin,
+          active: true, userId: null, hasPin: true,
+        }],
+      });
+      say(`${name} added (${addForm.role}).`);
+    }
+    setAddForm({ name: "", role: "tech", pin: "" });
+  }
+
+  async function setPinFor(m: Member) {
+    const pin = (pinInputs[m.id] ?? "").trim();
+    if (!validPin(pin)) { say("PIN must be 4 to 8 digits."); return; }
+    if (props.live) {
+      await run(async () => {
+        const { c, businessId } = sb();
+        await liveSetPin(c, businessId, m.id, pin);
+      }, `PIN ${m.hasPin ? "reset" : "set"} for ${m.name}.`);
+    } else {
+      props.applyState({ ...state, members: state.members.map((x) => x.id === m.id ? { ...x, pin, hasPin: true } : x) });
+      say(`PIN set for ${m.name}.`);
+    }
+    setPinInputs((v) => ({ ...v, [m.id]: "" }));
+  }
+
+  async function clearPinFor(m: Member) {
+    if (!window.confirm(`Clear ${m.name}'s PIN? They won't be able to PIN-switch until a new one is set.`)) return;
+    if (props.live) {
+      await run(async () => {
+        const { c, businessId } = sb();
+        await liveClearPin(c, businessId, m.id);
+      }, `PIN cleared for ${m.name}.`);
+    } else {
+      props.applyState({ ...state, members: state.members.map((x) => x.id === m.id ? { ...x, pin: "", hasPin: false } : x) });
+      say(`PIN cleared for ${m.name}.`);
+    }
+  }
+
+  async function removeUser(m: Member) {
+    if (!window.confirm(
+      `Remove ${m.name}? If they have movement history they are deactivated and their PIN is cleared, so reports keep their name.`)) return;
+    if (props.live) {
+      let result = "";
+      await run(async () => {
+        const { c, businessId } = sb();
+        result = await liveRemoveMember(c, businessId, m.id);
+      }, `${m.name} removed.`);
+      if (result === "deactivated") say(`${m.name} deactivated (history kept) and PIN cleared.`);
+    } else {
+      const hasHistory = state.movements.some((x) => x.userId === m.id);
+      props.applyState({
+        ...state,
+        members: hasHistory
+          ? state.members.map((x) => x.id === m.id ? { ...x, active: false, pin: "", hasPin: false } : x)
+          : state.members.filter((x) => x.id !== m.id),
+      });
+      say(hasHistory ? `${m.name} deactivated (history kept).` : `${m.name} removed.`);
+    }
+  }
+
+  return (
+    <section className="panel" id="settings-people">
+      <h2>People &amp; PINs</h2>
+      <p className="muted">
+        {props.live
+          ? "One email login signs this device in; everyone else switches with a PIN — no Supabase account per tech. PINs are hashed in the database and verified server-side (5 wrong tries = 5-minute lock). Set a PIN for yourself too, then use Switch / lock in the header."
+          : "Demo roster with visible PINs. Live mode stores PINs hashed server-side; add/remove/PIN works the same way."}
+      </p>
+      <ul className="list">
+        {state.members.map((m) => {
+          const lastOwner = m.role === "owner" && m.active && owners.length <= 1;
+          const isActor = m.id === props.user.id;
+          const isDeviceLogin = !!props.liveCtx && m.id === props.liveCtx.member.id;
+          return (
+            <li key={m.id} className="person-row">
+              <div className="row-between wrap">
+                <span>
+                  <input className="input slim person-name" defaultValue={m.name} aria-label={`Name for ${m.name}`}
+                    onBlur={(e) => {
+                      const name = e.target.value.trim();
+                      if (name && name !== m.name) {
+                        props.applyState({ ...state, members: state.members.map((x) => x.id === m.id ? { ...x, name } : x) });
+                        say(`Renamed to ${name}.`);
+                      } else {
+                        e.target.value = m.name;
+                      }
+                    }} />
+                  {!props.live && m.pin && <span className="muted"> · PIN {m.pin}</span>}
+                  {props.live && <span className="muted"> · {m.hasPin ? "PIN set" : "no PIN"}</span>}
+                  {m.userId && <span className="chip">email login</span>}
+                  {isDeviceLogin && <span className="chip">this device</span>}
+                  {!m.active && <span className="chip">inactive</span>}
+                </span>
+                <span className="row tight">
+                  <select className="input slim" value={m.role} disabled={lastOwner || busy}
+                    aria-label={`Role for ${m.name}`}
+                    onChange={(e) => {
+                      const role = e.target.value as Role;
+                      if (role === "owner" && !actorIsOwner) { say("Only an owner can promote someone to owner."); return; }
+                      props.applyState({ ...state, members: state.members.map((x) => x.id === m.id ? { ...x, role } : x) });
+                      say(`${m.name} is now ${role}.`);
+                    }}>
+                    {(["owner", "admin", "parts", "tech"] as Role[]).map((r) => (
+                      <option key={r} value={r} disabled={r === "owner" && !actorIsOwner}>{r}</option>
+                    ))}
+                  </select>
+                  <button className="btn small" disabled={busy || lastOwner || isActor}
+                    title={isActor ? "You cannot deactivate yourself" : undefined}
+                    onClick={() => {
+                      props.applyState({ ...state, members: state.members.map((x) => x.id === m.id ? { ...x, active: !x.active } : x) });
+                      say(`${m.name} ${m.active ? "deactivated" : "reactivated"}.`);
+                    }}>{m.active ? "Deactivate" : "Reactivate"}</button>
+                  <button className="btn small ghost danger" disabled={busy || lastOwner || isActor || isDeviceLogin}
+                    title={isDeviceLogin ? "This is the device email login" : isActor ? "You cannot remove yourself" : undefined}
+                    onClick={() => void removeUser(m)}>Remove</button>
+                </span>
+              </div>
+              <div className="row tight person-pin">
+                <input className="input slim" type="password" inputMode="numeric" autoComplete="off"
+                  placeholder={m.hasPin || (!props.live && m.pin) ? "New PIN (4–8 digits)" : "Set PIN (4–8 digits)"}
+                  value={pinInputs[m.id] ?? ""}
+                  onChange={(e) => setPinInputs((v) => ({ ...v, [m.id]: e.target.value.replace(/[^0-9]/g, "").slice(0, 8) }))} />
+                <button className="btn small" disabled={busy} onClick={() => void setPinFor(m)}>
+                  {m.hasPin || (!props.live && m.pin) ? "Reset PIN" : "Set PIN"}
+                </button>
+                {(m.hasPin || (!props.live && m.pin)) && (
+                  <button className="btn small ghost" disabled={busy} onClick={() => void clearPinFor(m)}>Clear PIN</button>
+                )}
+              </div>
+            </li>
+          );
+        })}
+      </ul>
+
+      <h3>Add a user</h3>
+      <div className="grid">
+        <label>Name<input className="input" placeholder="e.g. Alex" value={addForm.name}
+          onChange={(e) => setAddForm({ ...addForm, name: e.target.value })} /></label>
+        <label>Role
+          <select className="input" value={addForm.role}
+            onChange={(e) => setAddForm({ ...addForm, role: e.target.value as Role })}>
+            {(["owner", "admin", "parts", "tech"] as Role[]).map((r) => (
+              <option key={r} value={r} disabled={r === "owner" && !actorIsOwner}>{r}</option>
+            ))}
+          </select></label>
+        <label>PIN (4–8 digits)
+          <input className="input" type="password" inputMode="numeric" autoComplete="off"
+            value={addForm.pin}
+            onChange={(e) => setAddForm({ ...addForm, pin: e.target.value.replace(/[^0-9]/g, "").slice(0, 8) })} /></label>
+      </div>
+      <button className="btn primary" disabled={busy} onClick={() => void addUser()}>
+        {busy ? "Working…" : "Add user with PIN"}
+      </button>
+      <p className="muted">
+        The last active owner cannot be demoted, deactivated or removed, and
+        only an owner can add/promote an owner or set an owner&apos;s PIN.
+        {props.live && " Removing someone with movement history deactivates them and clears their PIN instead of deleting, so reports keep their name."}
+      </p>
+    </section>
+  );
+}
+
 
 function ListManager(props: Shared & { listKey: ListKey }) {
   const { state, listKey, say } = props;
@@ -2251,9 +2477,10 @@ function EmailLogin() {
       <p className="badge live">LIVE — shared data</p>
       <h2>Sign in</h2>
       <p className="muted">
-        Each person signs in with their own Supabase login (the email the owner
-        invited). No shared accounts, so the audit trail shows who did what.
-        PIN fast-switch is not available in live mode — see README.
+        This signs the <strong>device</strong> in — use the owner/admin login
+        once on the shop tablet. After that, each person switches with their
+        own PIN on the &ldquo;Who&apos;s working?&rdquo; screen; techs need no
+        email account, and every movement is stamped with who did it.
       </p>
       <div className="grid">
         <label>Email<input className="input" type="email" autoComplete="username" value={email}
@@ -2266,45 +2493,100 @@ function EmailLogin() {
         {busy ? "Signing in…" : "Sign in"}
       </button>
       {error && <p className="notice">{error}</p>}
-      <p className="muted">No login yet? Ask the owner to invite you (Supabase Dashboard → Authentication → Users → Invite user), then have them add your membership row — README step 3.</p>
+      <p className="muted">Techs don&apos;t need this login — ask an admin to add you in Settings → People with a PIN. This email login is the owner/admin device sign-in.</p>
     </div>
   );
 }
 
-function PinLogin({ state, onLogin }: { state: AppState; onLogin: (m: Member) => void }) {
+function PinLogin({ state, live, authMember, onLogin, onVerifyPin, onSignOutDevice }: {
+  state: AppState;
+  live: boolean;
+  authMember: Member | null;
+  onLogin: (m: Member) => void;
+  onVerifyPin?: (m: Member, pin: string) => Promise<{ ok: boolean; error?: string }>;
+  onSignOutDevice?: () => void;
+}) {
   const [picked, setPicked] = useState<Member | null>(null);
   const [pin, setPin] = useState("");
   const [error, setError] = useState("");
-  function submit() {
-    if (!picked) return;
-    if (pin === picked.pin) onLogin(picked);
-    else setError("Wrong PIN.");
+  const [busy, setBusy] = useState(false);
+  const roster = state.members.filter((m) => m.active);
+  const pickedNeedsPin = !!picked && (!live || picked.hasPin);
+  const pickedNoPin = !!picked && live && !picked.hasPin;
+  const pickedIsAuth = !!picked && !!authMember && picked.id === authMember.id;
+
+  async function submit() {
+    if (!picked || busy) return;
+    if (live && !picked.hasPin) {
+      // Bootstrap path: the device login itself may enter without a PIN
+      // until an admin sets one. PIN-only users must have a PIN set.
+      if (pickedIsAuth) onLogin(picked);
+      else setError("No PIN set for this user yet — ask an admin to set one in Settings → People.");
+      return;
+    }
+    if (!pin) { setError("Enter your PIN."); return; }
+    if (!live) {
+      if (pin === picked.pin) onLogin(picked);
+      else setError("Wrong PIN.");
+      return;
+    }
+    setBusy(true);
+    setError("");
+    try {
+      const r = await onVerifyPin?.(picked, pin);
+      if (r?.ok) onLogin(picked);
+      else setError(r?.error ?? "Wrong PIN.");
+    } catch (e) {
+      setError(friendlyError(e));
+    } finally {
+      setBusy(false);
+      setPin("");
+    }
   }
+
   return (
     <div className="shell narrow">
       <h1>{state.businessName}</h1>
-      {!isSupabaseConfigured && (
-        <p className="badge">DEMO MODE — local seeded data. PINs shown for click-through; live mode (with Supabase env vars set) uses email login instead — no PIN fast-switch yet.</p>
-      )}
+      {live
+        ? <p className="badge live">LIVE — shared data · device signed in{authMember ? ` as ${authMember.name}` : ""}</p>
+        : <p className="badge">DEMO MODE — local seeded data. PINs shown for click-through.</p>}
       <h2>Who&apos;s working?</h2>
       <div className="cards">
-        {state.members.filter((m) => m.active).map((m) => (
+        {roster.map((m) => (
           <button key={m.id} className={picked?.id === m.id ? "card selected" : "card"}
             onClick={() => { setPicked(m); setPin(""); setError(""); }}>
             <h3>{m.name}</h3>
-            <p>{m.role}{m.role === "tech" ? " · phone flow" : " · admin"}{!isSupabaseConfigured && <> · PIN {m.pin}</>}</p>
+            <p>{m.role}{m.role === "tech" ? " · phone flow" : " · admin"}
+              {!live && <> · PIN {m.pin}</>}
+              {live && (m.hasPin ? " · PIN set" : " · no PIN yet")}
+            </p>
           </button>
         ))}
+        {roster.length === 0 && <p className="muted">No active users. An admin needs to add people in Settings → People.</p>}
       </div>
-      {picked && (
+      {picked && pickedNoPin && !pickedIsAuth && (
+        <p className="notice">No PIN set for {picked.name} yet — an admin sets it in Settings → People, then they can switch in here.</p>
+      )}
+      {picked && (pickedNeedsPin || pickedIsAuth) && (
         <div className="row">
-          <input className="input huge-input" type="password" inputMode="numeric" placeholder={`PIN for ${picked.name}`}
-            value={pin} onChange={(e) => setPin(e.target.value)}
-            onKeyDown={(e) => { if (e.key === "Enter") submit(); }} />
-          <button className="btn primary huge" onClick={submit}>Sign in</button>
+          {pickedNeedsPin && (
+            <input className="input huge-input" type="password" inputMode="numeric" autoComplete="off"
+              placeholder={`PIN for ${picked.name}`}
+              value={pin} onChange={(e) => setPin(e.target.value.replace(/[^0-9]/g, "").slice(0, 8))}
+              onKeyDown={(e) => { if (e.key === "Enter") void submit(); }} />
+          )}
+          <button className="btn primary huge" disabled={busy} onClick={() => void submit()}>
+            {busy ? "Checking…" : pickedNeedsPin ? "Sign in" : `Continue as ${picked.name}`}
+          </button>
         </div>
       )}
+      {picked && pickedNoPin && pickedIsAuth && (
+        <p className="muted">You can continue without a PIN until one is set — set PINs for everyone (including yourself) in Settings → People so the lock screen protects admin access.</p>
+      )}
       {error && <p className="notice">{error}</p>}
+      {live && onSignOutDevice && (
+        <p><button className="btn ghost" onClick={onSignOutDevice}>Sign out this device</button></p>
+      )}
     </div>
   );
 }

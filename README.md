@@ -119,25 +119,40 @@ runs in clearly-labeled DEMO MODE on local seeded data.
 You can start at $0/$0 to test, but do not put the shop's real inventory on
 the free database tier.
 
-### 3. Invite the 3–5 pilot users
-1. Supabase Dashboard → Authentication → Users → **Invite user** per person
-   (or Add user with a temporary password). Each tech gets their own login —
-   no shared accounts, so the audit trail means something.
-2. For each, add a membership row (SQL Editor), with their role:
-   ```sql
-   insert into public.memberships (business_id, user_id, display_name, role)
-   select '<business-id>', id, 'Alex', 'tech'
-   from auth.users where email = 'alex@example.com';
-   ```
-   Roles: `owner` / `admin` (full), `parts` (receive/count/edit parts),
-   `tech` (issue to jobs only). Fine-tune in Settings → Permission matrix.
-3. Each person opens the URL on their phone → browser menu →
-   **Add to Home Screen** (installs the PWA). Allow camera permission.
-4. Shared shop tablet: there is no PIN fast-switch in live mode yet —
-   each person signs in with their own email login (sign out from the
-   header to switch). A PIN switch needs a server route to verify PINs
-   against `pin_hash` without exposing hashes to the browser, which is
-   not built — see "What's NOT done yet".
+### 3. Add the pilot users (PIN switching — no per-tech accounts)
+One owner/admin email login signs each **device** in. Everyone else is a
+PIN user managed in the app:
+
+1. **Existing live project? Run the PIN migration once**: Supabase →
+   SQL Editor → paste all of `supabase/migration-pin-users.sql` → Run.
+   (Fresh projects get this from `schema.sql` already.) Until it runs,
+   the app keeps working in email-login mode and PIN actions tell you to
+   run it.
+2. Open the app, sign in with the owner email login.
+3. **Settings → People & PINs → Add a user**: name, role, 4–8 digit PIN.
+   Repeat per tech. Also **set a PIN for yourself** (owner) so the lock
+   screen protects admin access.
+4. Header → **Switch / lock** → "Who's working?" roster. Each person taps
+   their name and enters their PIN. Techs land in the phone Tech view;
+   admin/owner PINs land in Admin view. Every movement is stamped with
+   the PIN actor and validated against their role in the database.
+5. Roles: `owner` / `admin` (full), `parts` (receive/count/edit parts),
+   `tech` (issue/return; tick **transfer** in Settings → Permission
+   matrix if techs should transfer). Admins can rename, re-role,
+   deactivate, reset/clear PINs, and remove users in Settings → People.
+   Removing someone with movement history deactivates them + clears
+   their PIN so reports keep their name.
+6. Each phone/tablet: open the URL → **Add to Home Screen** (installs
+   the PWA), allow camera. Sign the device in once with the owner/admin
+   email; after that it's PIN switching only. **Sign out device** (header
+   / lock screen) ends the email session.
+
+PIN security model: PINs are bcrypt-hashed in `pin_credentials`, a table
+with no client privileges — hashes never reach the browser. Verification
+is a security-definer RPC with lockout (5 wrong tries = 5-minute lock).
+A PIN is identity for audit + role gating on a shared device, not strong
+authentication: the owner email login is the security boundary, so lock/
+switch between users and sign devices out when they leave the shop.
 
 ### 4. Load the shop's data
 - **Locations first**: create bins/shelves/trucks (code like `BIN-C1`),
@@ -177,8 +192,9 @@ movements with a reason — history is never rewritten.
 - [x] RLS on every table; business isolation + role permission matrix
 - [x] Stock/movements writable only through the RPC (no direct-write policy)
 - [x] Passwords handled by Supabase Auth (hashed by Supabase, never in app code)
-- [ ] PIN fast-switch in live mode (see "What's NOT done yet" — deliberately
-      left out; verifying a PIN needs a server route, not browser code)
+- [x] PIN fast-switch in live mode: bcrypt hashes in `pin_credentials`
+      (no client privileges), server-side verify RPC with 5-try lockout,
+      movements stamped + permission-checked by PIN actor
 - [x] Anon key is safe in the browser *because* RLS enforces access;
       service-role key stays server-only and out of git (`.env.local` ignored)
 - [ ] Before charging anyone: business-structure / H-1B check with attorney
@@ -186,9 +202,13 @@ movements with a reason — history is never rewritten.
 
 ## What's wired now (Dec 10, 2026)
 
-- **Supabase Auth login**: email + password sign-in; the app loads your
-  business + membership (role) and shows a green LIVE badge. No membership
-  row → a plain-language screen telling you to run `seed-example.sql`.
+- **Supabase Auth login + PIN switching**: one owner/admin email login
+  signs the device in (green LIVE badge); people then switch via the PIN
+  roster, no per-tech accounts. Admins add/remove users and set/reset
+  PINs in Settings → People. Movements stamp the PIN actor. No
+  membership row → a plain-language screen telling you to run
+  `seed-example.sql`. Existing projects: run
+  `supabase/migration-pin-users.sql` once.
 - **Shared live data**: parts, locations, stock, jobs, movements, dropdown
   lists (categories/units/suppliers/customers), roster, permission matrix,
   and settings all read from Supabase and render on the same screens.
@@ -209,17 +229,14 @@ movements with a reason — history is never rewritten.
 
 ## What's NOT done yet (honest list)
 
-- **PIN fast-switch in live mode**: the `pin_hash` column exists, but no
-  flow sets or verifies PINs. Verifying a PIN securely needs a server
-  route (browser code must never see hashes); until that exists, each
-  person signs in with their own email login. Demo-mode PINs are
-  demo-only and do not carry over.
+- **Idle auto-lock**: PIN switching + manual Switch/lock exist; an
+  inactivity timer that auto-locks to the roster is not built yet.
 - CSV import screen with validation preview (format specified above).
 - Bin-label QR print sheet; part photos.
-- Session timeout, device list/revoke.
+- Idle auto-lock timer, device list/revoke.
 - Offline scan queue (Phase 1.5 if bay Wi-Fi is weak).
 - Sentry error logging + uptime check; nightly export job.
-- "Last active owner can't be removed" trigger (app-level note only).
+- (Done: last-active-owner guard is a database trigger.)
 - Storefront integration layer (QuickBooks/Excel/Outlook/Copilot), per-seat
   billing, tenant #2 onboarding — after the pilot proves out.
 
@@ -234,8 +251,10 @@ lib/            types.ts (roles/permissions), seed.ts (demo data),
                 supabase.ts (client, RPC call, realtime subscribe),
                 live.ts (live-mode data layer: load state, membership,
                 part/job adds, Settings write-through)
-supabase/       schema.sql (tables, RLS, apply_movement RPC),
-                seed-example.sql (first business + owner),
-                realtime.sql (one-time Realtime enable for pre-Dec-11 projects)
+supabase/       schema.sql (tables, RLS, apply_movement + PIN RPCs),
+                migration-pin-users.sql (one-time PIN upgrade for live
+                projects), seed-example.sql (first business + owner),
+                realtime.sql (one-time Realtime enable for pre-Dec-11
+                projects), fix-grants.sql (older projects)
 .env.example    copy to .env.local; absent = demo mode
 ```

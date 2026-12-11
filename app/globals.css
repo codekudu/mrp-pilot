@@ -245,3 +245,9 @@ summary { cursor: pointer; font-weight: 600; padding: 8px 0; }
   .print-label, .print-label * { visibility: visible; }
   .print-label { position: fixed; inset: 24px auto auto 24px; border: 1px solid #000; }
 }
+
+/* Settings → People & PINs */
+.person-row { display: flex; flex-direction: column; gap: 8px; }
+.person-name { font-weight: 600; max-width: 180px; }
+.person-pin { flex-wrap: wrap; }
+.person-pin .input { max-width: 200px; }

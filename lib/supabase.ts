@@ -41,15 +41,19 @@ export function getSupabase(): SupabaseClient | null {
   }
 }
 
-/** Call the transactional movement RPC. Server is source of truth. */
+/** Call the transactional movement RPC. Server is source of truth.
+ *  actorMembershipId is the PIN-switched person; the RPC validates the
+ *  actor belongs to the business and may record this movement type, and
+ *  stamps the movement with them (device session stays in user_id). */
 export async function applyMovementRpc(args: {
   businessId: string; type: string; partId: string; qty: number;
   fromLocationId?: string | null; toLocationId?: string | null;
   jobId?: string | null; idempotencyKey: string; note?: string;
+  actorMembershipId?: string | null;
 }) {
   const sb = getSupabase();
   if (!sb) throw new Error("Supabase is not configured (demo mode).");
-  const { data, error } = await sb.rpc("apply_movement", {
+  const base = {
     p_business_id: args.businessId,
     p_type: args.type,
     p_part_id: args.partId,
@@ -59,9 +63,22 @@ export async function applyMovementRpc(args: {
     p_job_id: args.jobId ?? null,
     p_idempotency_key: args.idempotencyKey,
     p_note: args.note ?? "",
+  };
+  const { data, error } = await sb.rpc("apply_movement", {
+    ...base, p_actor_membership_id: args.actorMembershipId ?? null,
   });
-  if (error) throw error;
-  return data;
+  if (!error) return data;
+  // Pre-migration project (PIN migration not run yet): the 10-arg function
+  // doesn't exist. Fall back to the old signature so the live app keeps
+  // working until supabase/migration-pin-users.sql is run.
+  const msg = String((error as { message?: string }).message ?? "");
+  const code = String((error as { code?: string }).code ?? "");
+  if (code === "PGRST202" || /could not find the function|p_actor_membership_id/i.test(msg)) {
+    const retry = await sb.rpc("apply_movement", base);
+    if (retry.error) throw retry.error;
+    return retry.data;
+  }
+  throw error;
 }
 
 /**

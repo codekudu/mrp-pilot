@@ -23,7 +23,9 @@ import {
 
 export interface LiveContext {
   businessId: string;
-  /** The signed-in user, as a Member (id = auth user id). */
+  authUserId: string;
+  /** The device-session login's membership (id = membership id). The
+   *  active PIN actor may be a different member; see App. */
   member: Member;
 }
 
@@ -40,7 +42,7 @@ export async function loadMyMembership(
 ): Promise<LiveContext | null> {
   const { data: rows, error } = await sb
     .from("memberships")
-    .select("business_id, display_name, role, active, created_at")
+    .select("id, business_id, display_name, role, active, created_at")
     .eq("user_id", userId)
     .eq("active", true)
     .order("created_at", { ascending: true })
@@ -50,14 +52,46 @@ export async function loadMyMembership(
   if (!row || !row.business_id) return null;
   return {
     businessId: str(row.business_id),
+    authUserId: userId,
     member: {
-      id: userId,
+      id: str(row.id),
       name: str(row.display_name) || "—",
       role: asRole(row.role),
       pin: "",
       active: true,
+      userId,
     },
   };
+}
+
+
+/** Movements with PIN-actor columns; falls back to the pre-migration
+ *  column set so the app keeps working until migration-pin-users.sql runs. */
+async function loadMovements(sb: SupabaseClient, businessId: string) {
+  const cols = "id, type, part_id, qty, from_location_id, to_location_id, job_id, user_id, actor_membership_id, actor_name, idempotency_key, note, created_at";
+  const res = await sb.from("movements").select(cols)
+    .eq("business_id", businessId).order("created_at", { ascending: false }).limit(500);
+  if (!res.error) return res;
+  const msg = String((res.error as { message?: string }).message ?? "");
+  if (!/actor_membership_id|actor_name/.test(msg)) return res;
+  return sb.from("movements")
+    .select("id, type, part_id, qty, from_location_id, to_location_id, job_id, user_id, idempotency_key, note, created_at")
+    .eq("business_id", businessId).order("created_at", { ascending: false }).limit(500);
+}
+
+/** Which members have a PIN set (hashes never leave the DB). Empty map
+ *  when the PIN migration has not run yet. */
+async function loadPinStatus(
+  sb: SupabaseClient, businessId: string,
+): Promise<Map<string, boolean>> {
+  try {
+    const { data, error } = await sb.rpc("member_pin_status", { p_business_id: businessId });
+    if (error || !Array.isArray(data)) return new Map();
+    return new Map(data.map((r: { membership_id?: unknown; has_pin?: unknown }) =>
+      [str(r.membership_id), r.has_pin === true]));
+  } catch {
+    return new Map();
+  }
 }
 
 /** Fetch the whole business dataset and map it onto the demo's AppState. */
@@ -68,7 +102,7 @@ export async function loadLiveState(
   const [bizRes, membersRes, catsRes, unitsRes, supsRes, custsRes, locsRes,
     partsRes, jobsRes, stockRes, movsRes, settingsRes, jobLinesRes] = await Promise.all([
     sb.from("businesses").select("name").eq("id", businessId).maybeSingle(),
-    sb.from("memberships").select("user_id, display_name, role, active").eq("business_id", businessId).order("display_name"),
+    sb.from("memberships").select("id, user_id, display_name, role, active").eq("business_id", businessId).order("display_name"),
     sb.from("categories").select("id, name").eq("business_id", businessId).order("name"),
     sb.from("units").select("id, name").eq("business_id", businessId).order("name"),
     sb.from("suppliers").select("id, name").eq("business_id", businessId).order("name"),
@@ -77,7 +111,7 @@ export async function loadLiveState(
     sb.from("parts").select("id, part_number, barcode, description, category_id, unit_id, supplier_id, cost, reorder_point, lead_time_days").eq("business_id", businessId).order("part_number"),
     sb.from("jobs").select("id, number, customer_id, status, note").eq("business_id", businessId).order("created_at", { ascending: false }),
     sb.from("stock").select("part_id, location_id, qty").eq("business_id", businessId),
-    sb.from("movements").select("id, type, part_id, qty, from_location_id, to_location_id, job_id, user_id, idempotency_key, note, created_at").eq("business_id", businessId).order("created_at", { ascending: false }).limit(500),
+    loadMovements(sb, businessId),
     sb.from("settings").select("permissions, allow_negative, default_category_id, default_unit_id").eq("business_id", businessId).maybeSingle(),
     sb.from("job_lines").select("id, job_id, part_id, qty_planned").eq("business_id", businessId),
   ]);
@@ -86,14 +120,19 @@ export async function loadLiveState(
     if (r.error) throw r.error;
   }
 
+  const pinStatus = await loadPinStatus(sb, businessId);
   const members: Member[] = (membersRes.data ?? []).map((m) => ({
-    id: str(m.user_id),
+    id: str(m.id),
     name: str(m.display_name) || "—",
     role: asRole(m.role),
     pin: "",
     active: m.active !== false,
-  }));
-  const nameByUserId = new Map(members.map((m) => [m.id, m.name]));
+    userId: (m.user_id as string | null) ?? null,
+    hasPin: pinStatus.get(str(m.id)) === true,
+  })).filter((m) => m.id);
+  const nameByMemberId = new Map(members.map((m) => [m.id, m.name]));
+  const memberByUserId = new Map(
+    members.filter((m) => m.userId).map((m) => [m.userId as string, m]));
   const opts = (rows: unknown): ListOption[] =>
     (Array.isArray(rows) ? rows : [])
       .map((o) => ({ id: str((o as { id?: unknown })?.id), name: str((o as { name?: unknown })?.name) }))
@@ -140,8 +179,10 @@ export async function loadLiveState(
     fromLocationId: (m.from_location_id as string | null) ?? null,
     toLocationId: (m.to_location_id as string | null) ?? null,
     jobId: (m.job_id as string | null) ?? null,
-    userId: str(m.user_id),
-    userName: nameByUserId.get(str(m.user_id)) ?? "—",
+    userId: str(m.actor_membership_id) || memberByUserId.get(str(m.user_id))?.id || str(m.user_id),
+    userName: str(m.actor_name)
+      || nameByMemberId.get(str(m.actor_membership_id))
+      || memberByUserId.get(str(m.user_id))?.name || "—",
     idempotencyKey: str(m.idempotency_key),
     createdAt: str(m.created_at),
     note: str(m.note),
@@ -205,6 +246,7 @@ export async function liveAddPart(
   sb: SupabaseClient,
   businessId: string,
   input: NewPartInput,
+  actorMembershipId?: string | null,
 ): Promise<void> {
   const { data, error } = await sb.from("parts").insert({
     business_id: businessId,
@@ -224,6 +266,7 @@ export async function liveAddPart(
       businessId, type: "check_in", partId: (data as { id: string }).id,
       qty: input.openingQty, toLocationId: input.openingLocationId,
       idempotencyKey: newIdempotencyKey(), note: "Opening stock",
+      actorMembershipId: actorMembershipId ?? null,
     });
   }
 }
@@ -300,10 +343,10 @@ export async function persistStateDiff(
 
   for (const m of next.members) {
     const old = prev.members.find((x) => x.id === m.id);
-    if (old && (old.role !== m.role || old.active !== m.active)) {
+    if (old && (old.role !== m.role || old.active !== m.active || old.name !== m.name)) {
       const { error } = await sb.from("memberships")
-        .update({ role: m.role, active: m.active })
-        .eq("business_id", businessId).eq("user_id", m.id);
+        .update({ role: m.role, active: m.active, display_name: m.name })
+        .eq("business_id", businessId).eq("id", m.id);
       must(error);
     }
   }
@@ -429,4 +472,70 @@ export async function persistStateDiff(
       }
     }
   }
+}
+
+// ============================================================ PIN users
+// PINs are verified/set only inside security-definer RPCs; hashes live in
+// pin_credentials with no client privileges and never reach the browser.
+
+function pinMigrationHint(e: unknown): unknown {
+  const msg = String((e as { message?: string })?.message ?? "");
+  const code = String((e as { code?: string })?.code ?? "");
+  if (code === "PGRST202" || /could not find the function/i.test(msg)) {
+    return new Error(
+      "PIN users need a one-time database update: run supabase/migration-pin-users.sql in the Supabase SQL Editor, then try again.");
+  }
+  return e;
+}
+
+export async function liveVerifyPin(
+  sb: SupabaseClient, businessId: string, membershipId: string, pin: string,
+): Promise<{ ok: boolean; error?: string }> {
+  const { data, error } = await sb.rpc("verify_pin", {
+    p_business_id: businessId, p_membership_id: membershipId, p_pin: pin,
+  });
+  if (error) throw pinMigrationHint(error);
+  const r = (data ?? {}) as { ok?: unknown; error?: unknown };
+  return { ok: r.ok === true, error: typeof r.error === "string" ? r.error : undefined };
+}
+
+export async function liveCreatePinUser(
+  sb: SupabaseClient, businessId: string,
+  input: { name: string; role: Role; pin: string },
+): Promise<string> {
+  const { data, error } = await sb.rpc("create_pin_user", {
+    p_business_id: businessId, p_display_name: input.name,
+    p_role: input.role, p_pin: input.pin,
+  });
+  if (error) throw pinMigrationHint(error);
+  return str(data);
+}
+
+export async function liveSetPin(
+  sb: SupabaseClient, businessId: string, membershipId: string, pin: string,
+): Promise<void> {
+  const { error } = await sb.rpc("set_pin", {
+    p_business_id: businessId, p_membership_id: membershipId, p_pin: pin,
+  });
+  if (error) throw pinMigrationHint(error);
+}
+
+export async function liveClearPin(
+  sb: SupabaseClient, businessId: string, membershipId: string,
+): Promise<void> {
+  const { error } = await sb.rpc("clear_pin", {
+    p_business_id: businessId, p_membership_id: membershipId,
+  });
+  if (error) throw pinMigrationHint(error);
+}
+
+/** Returns "deleted" (no history) or "deactivated" (history kept). */
+export async function liveRemoveMember(
+  sb: SupabaseClient, businessId: string, membershipId: string,
+): Promise<string> {
+  const { data, error } = await sb.rpc("remove_member", {
+    p_business_id: businessId, p_membership_id: membershipId,
+  });
+  if (error) throw pinMigrationHint(error);
+  return str(data) || "deactivated";
 }

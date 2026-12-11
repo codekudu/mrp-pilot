@@ -35,11 +35,11 @@ export function seedState(): AppState {
   return {
     businessName: "Demo Truck Repair (sample data)",
     members: [
-      { id: "m1", name: "Mike", role: "owner", pin: "1111", active: true },
-      { id: "m2", name: "Sarah", role: "admin", pin: "2222", active: true },
-      { id: "m3", name: "Dana", role: "parts", pin: "3333", active: true },
-      { id: "m4", name: "Alex", role: "tech", pin: "5555", active: true },
-      { id: "m5", name: "Ben", role: "tech", pin: "6666", active: true },
+      { id: "m1", name: "Mike", role: "owner", pin: "1111", active: true, hasPin: true },
+      { id: "m2", name: "Sarah", role: "admin", pin: "2222", active: true, hasPin: true },
+      { id: "m3", name: "Dana", role: "parts", pin: "3333", active: true, hasPin: true },
+      { id: "m4", name: "Alex", role: "tech", pin: "5555", active: true, hasPin: true },
+      { id: "m5", name: "Ben", role: "tech", pin: "6666", active: true, hasPin: true },
     ],
     categories, units, suppliers, customers, locations, parts, stock, jobs,
     jobLines: [

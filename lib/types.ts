@@ -29,7 +29,16 @@ export const DEFAULT_PERMISSIONS: Record<Role, Permission[]> = {
   tech: ["issue"],
 };
 
-export interface Member { id: string; name: string; role: Role; pin: string; active: boolean }
+export interface Member {
+  /** Membership id (live) / local id (demo). Movements stamp this as actor. */
+  id: string; name: string; role: Role;
+  /** Demo mode only — live PINs are hashed server-side, never sent here. */
+  pin: string; active: boolean;
+  /** Supabase Auth user id, or null for PIN-only users. */
+  userId?: string | null;
+  /** Live mode: a PIN is set for this person (hash itself never leaves DB). */
+  hasPin?: boolean;
+}
 export interface ListOption { id: string; name: string }
 export interface Location { id: string; code: string; name: string }
 export interface Part {
