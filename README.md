@@ -29,18 +29,26 @@ Phones / tablets / desktop (PWA, installable)
   panel (business/defaults, people & roles, permission matrix, managed
   dropdown lists with rename/merge/delete, sticky save bar).
 - **Tech view** (phone-first): bottom nav with a big orange Scan button —
-  Find (big search/scan, location chips, Issue/Transfer/Return), Move
-  (few taps, qty stepper, searchable part picker), Jobs. Techs always land
+  Find (big search, location chips, Issue/Transfer/Return), Move
+  (few taps, qty stepper, searchable part picker), Jobs (issue/return and
+  **Mark job finished** / reopen). Techs always land
   here; owner/admin/parts switch with the Admin/Tech toggle in the header.
-  Techs default to issue/return only — tick **Transfer parts between
-  locations** for the tech role in Settings → Permission matrix if they
-  should transfer between locations.
+  Techs default to issue/return + closing out jobs — tick **Transfer parts
+  between locations** for the tech role in Settings → Permission matrix if
+  they should transfer between locations; untick **Close out / reopen jobs**
+  there if techs should not close jobs.
 
 **Scanner:** rear camera in HD with an aiming frame and "Scanning…"
 status; reads QR, Data Matrix, PDF417, Aztec, Code 128/39/93, UPC/EAN,
 ITF and Codabar (native BarcodeDetector on Chrome/Android, ZXing
 elsewhere), torch toggle where supported, beep/vibration on a read,
-photo-of-label fallback and manual entry. Buttons use plain shop
+photo-of-label fallback and manual entry. There is ONE Scan button per
+view (tech bottom bar / admin sidebar) and it is context-aware: with the
+move form open it picks the part being moved (job stays set when issuing
+from a job); with the add/edit part form open it fills the barcode field;
+anywhere else it finds/opens the part, or starts scan-to-add for an
+unknown code. The only extra scan button is inside the part-detail
+overlay's edit form, which covers the footer/sidebar. Buttons use plain shop
 language ("Issue part to job", "Receive part into stock", "Return part
 to stock") — movement history uses the matching past tense.
 
@@ -146,8 +154,9 @@ PIN user managed in the app:
    admin/owner PINs land in Admin view. Every movement is stamped with
    the PIN actor and validated against their role in the database.
 5. Roles: `owner` / `admin` (full), `parts` (receive/count/edit parts),
-   `tech` (issue/return; tick **transfer** in Settings → Permission
-   matrix if techs should transfer). Admins can rename, re-role,
+   `tech` (issue/return + close out jobs; tick **transfer** in Settings →
+   Permission matrix if techs should transfer, untick **Close out / reopen
+   jobs** if they should not close jobs). Admins can rename, re-role,
    deactivate, reset/clear PINs, and remove users in Settings → People.
    Removing someone with movement history deactivates them + clears
    their PIN so reports keep their name.
@@ -233,6 +242,14 @@ movements with a reason — history is never rewritten.
   locations, lists, roster, settings) refresh every signed-in screen within
   a second or two. Run `supabase/realtime.sql` once if your project was
   created before Dec 11, 2026.
+- **Techs close out jobs**: "Mark job finished" / "Reopen job" in Tech
+  Jobs and Admin Jobs, gated by the **Close out / reopen jobs** permission
+  (default on for every role; Settings → Permission matrix turns it off
+  per role). Closing warns if planned parts were never issued, records
+  who closed it and when, and live mode validates the PIN actor in the
+  `set_job_status` RPC. Existing projects: run
+  `supabase/migration-tech-close-jobs.sql` once (until then closing falls
+  back to the device login and the app says so).
 - **Demo mode unchanged**: with no env vars, the app runs exactly as
   before on seeded local data, labeled DEMO MODE, with PIN sign-in.
 
@@ -262,7 +279,9 @@ lib/            types.ts (roles/permissions), seed.ts (demo data),
                 part/job adds, Settings write-through)
 supabase/       schema.sql (tables, RLS, apply_movement + PIN RPCs),
                 migration-pin-users.sql (one-time PIN upgrade for live
-                projects), seed-example.sql (first business + owner),
+                projects), migration-tech-close-jobs.sql (one-time
+                tech job close-out upgrade), seed-example.sql (first
+                business + owner),
                 realtime.sql (one-time Realtime enable for pre-Dec-11
                 projects), fix-grants.sql (older projects)
 .env.example    copy to .env.local; absent = demo mode

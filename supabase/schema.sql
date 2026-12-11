@@ -111,6 +111,9 @@ create table if not exists public.jobs (
   customer_id uuid references public.customers(id),
   status text not null default 'open' check (status in ('open','done')),
   note text not null default '',
+  closed_by_membership_id uuid references public.memberships(id),
+  closed_by_name text,          -- who closed it out (PIN actor snapshot)
+  closed_at timestamptz,
   created_at timestamptz not null default now(),
   unique (business_id, number)
 );
@@ -199,16 +202,17 @@ declare
   v_matrix jsonb;
 begin
   if v_role is null then return false; end if;
-  if v_role in ('owner','admin') then return true; end if;
+  if v_role = 'owner' then return true; end if;
   select permissions into v_matrix from public.settings where business_id = p_business_id;
+  if v_role = 'admin' and p_permission <> 'close_jobs' then return true; end if;
   if v_matrix is not null and v_matrix ? v_role then
     return (v_matrix -> v_role) @> to_jsonb(p_permission);
   end if;
-  -- Defaults mirror lib/types.ts DEFAULT_PERMISSIONS.
+  if v_role = 'admin' then return true; end if;  -- close_jobs default on
   if v_role = 'parts' then
-    return p_permission in ('receive','issue','transfer','count','edit_parts','edit_locations','see_costs','see_reports');
+    return p_permission in ('receive','issue','transfer','count','edit_parts','close_jobs','edit_locations','see_costs','see_reports');
   end if;
-  return p_permission = 'issue';  -- tech
+  return p_permission in ('issue','close_jobs');  -- tech
 end $$;
 
 -- ============================================================ actor helpers
@@ -228,15 +232,17 @@ declare
   v_matrix jsonb;
 begin
   if v_role is null then return false; end if;
-  if v_role in ('owner','admin') then return true; end if;
+  if v_role = 'owner' then return true; end if;
   select permissions into v_matrix from public.settings where business_id = p_business_id;
+  if v_role = 'admin' and p_permission <> 'close_jobs' then return true; end if;
   if v_matrix is not null and v_matrix ? v_role then
     return (v_matrix -> v_role) @> to_jsonb(p_permission);
   end if;
+  if v_role = 'admin' then return true; end if;  -- close_jobs default on
   if v_role = 'parts' then
-    return p_permission in ('receive','issue','transfer','count','edit_parts','edit_locations','see_costs','see_reports');
+    return p_permission in ('receive','issue','transfer','count','edit_parts','close_jobs','edit_locations','see_costs','see_reports');
   end if;
-  return p_permission = 'issue';  -- tech
+  return p_permission in ('issue','close_jobs');  -- tech
 end $$;
 
 -- Which roster members have a PIN (never the hash itself).
@@ -573,6 +579,60 @@ begin
   return v_movement;
 end $$;
 
+-- ======================================================== close out jobs
+-- Techs close/reopen jobs as their PIN actor; validated here, not by
+-- the device login's RLS. Stamps closed_by/at for the audit trail.
+create or replace function public.set_job_status(
+  p_business_id uuid,
+  p_job_id uuid,
+  p_status text,
+  p_actor_membership_id uuid
+) returns text
+language plpgsql security definer set search_path = public as $$
+declare
+  v_actor public.memberships;
+  v_job public.jobs;
+begin
+  -- The device session must belong to the business (security boundary).
+  if not public.is_member(p_business_id) then
+    raise exception 'Not a member of this business.';
+  end if;
+  if p_status not in ('open','done') then
+    raise exception 'Job status must be open or done.';
+  end if;
+  select * into v_actor from public.memberships
+  where id = p_actor_membership_id and business_id = p_business_id;
+  if not found or not v_actor.active then
+    raise exception 'That user is not active in this business. Switch user and try again.';
+  end if;
+  if not public.actor_has_permission(p_business_id, v_actor.id, 'close_jobs') then
+    raise exception '% (%) cannot close out jobs. An admin can allow it in Settings → Permission matrix.',
+      v_actor.display_name, v_actor.role;
+  end if;
+  select * into v_job from public.jobs
+  where id = p_job_id and business_id = p_business_id
+  for update;
+  if not found then
+    raise exception 'Job not found.';
+  end if;
+  if p_status = 'done' then
+    update public.jobs set
+      status = 'done',
+      closed_by_membership_id = v_actor.id,
+      closed_by_name = v_actor.display_name,
+      closed_at = now()
+    where id = p_job_id;
+  else
+    update public.jobs set
+      status = 'open',
+      closed_by_membership_id = null,
+      closed_by_name = null,
+      closed_at = null
+    where id = p_job_id;
+  end if;
+  return p_status;
+end $$;
+
 -- ==================================================================== RLS
 alter table public.businesses  enable row level security;
 alter table public.memberships enable row level security;
@@ -707,3 +767,4 @@ grant execute on function public.clear_pin(uuid, uuid) to authenticated;
 grant execute on function public.create_pin_user(uuid, text, text, text) to authenticated;
 grant execute on function public.remove_member(uuid, uuid) to authenticated;
 grant execute on function public.apply_movement(uuid, text, uuid, numeric, uuid, uuid, uuid, text, text, uuid) to authenticated;
+grant execute on function public.set_job_status(uuid, uuid, text, uuid) to authenticated;

@@ -94,6 +94,19 @@ async function loadPinStatus(
   }
 }
 
+/** Jobs with closed-by columns; falls back to the pre-migration column
+ *  set so the app keeps working until migration-tech-close-jobs.sql runs. */
+async function loadJobs(sb: SupabaseClient, businessId: string) {
+  const res = await sb.from("jobs")
+    .select("id, number, customer_id, status, note, closed_by_membership_id, closed_by_name, closed_at")
+    .eq("business_id", businessId).order("created_at", { ascending: false });
+  if (!res.error) return res;
+  const msg = String((res.error as { message?: string }).message ?? "");
+  if (!/closed_by|closed_at/.test(msg)) return res;
+  return sb.from("jobs").select("id, number, customer_id, status, note")
+    .eq("business_id", businessId).order("created_at", { ascending: false });
+}
+
 /** Fetch the whole business dataset and map it onto the demo's AppState. */
 export async function loadLiveState(
   sb: SupabaseClient,
@@ -109,7 +122,7 @@ export async function loadLiveState(
     sb.from("customers").select("id, name").eq("business_id", businessId).order("name"),
     sb.from("locations").select("id, code, name").eq("business_id", businessId).order("code"),
     sb.from("parts").select("id, part_number, barcode, description, category_id, unit_id, supplier_id, cost, reorder_point, lead_time_days").eq("business_id", businessId).order("part_number"),
-    sb.from("jobs").select("id, number, customer_id, status, note").eq("business_id", businessId).order("created_at", { ascending: false }),
+    loadJobs(sb, businessId),
     sb.from("stock").select("part_id, location_id, qty").eq("business_id", businessId),
     loadMovements(sb, businessId),
     sb.from("settings").select("permissions, allow_negative, default_category_id, default_unit_id").eq("business_id", businessId).maybeSingle(),
@@ -162,6 +175,9 @@ export async function loadLiveState(
     customerId: str(j.customer_id),
     status: (j.status as "open" | "done") ?? "open",
     note: str(j.note),
+    closedById: (j.closed_by_membership_id as string | null) ?? null,
+    closedByName: str(j.closed_by_name),
+    closedAt: (j.closed_at as string | null) ?? null,
   }));
   const jobLines: JobLine[] = ((jobLinesRes.data as Record<string, unknown>[] | null) ?? []).map((l) => ({
     id: str(l.id), jobId: str(l.job_id), partId: str(l.part_id), qtyPlanned: num(l.qty_planned),
@@ -206,6 +222,16 @@ export async function loadLiveState(
       const valid = stored.filter((x): x is Permission =>
         ALL_PERMISSIONS.includes(x as Permission));
       if (valid.length > 0) permissions[role] = valid;
+    }
+  }
+  // Matrix saved before close_jobs existed: nobody has it yet, so grant
+  // the new defaults (tech/parts) until the migration/settings save
+  // persists it. Once any role carries it, the stored matrix rules.
+  const anyCloseJobs = (Object.keys(permissions) as Role[]).some(
+    (r) => Array.isArray(storedPerms[r]) && (storedPerms[r] as unknown[]).includes("close_jobs"));
+  if (!anyCloseJobs && Object.keys(storedPerms).length > 0) {
+    for (const r of ["parts", "tech"] as Role[]) {
+      if (!permissions[r].includes("close_jobs")) permissions[r] = [...permissions[r], "close_jobs"];
     }
   }
   permissions.owner = [...ALL_PERMISSIONS];
@@ -389,14 +415,17 @@ export async function persistStateDiff(
     }
   }
 
-  // 3) Job edits (number/customer/note/status).
+  // 3) Job edits (number/customer/note). Status/closed-by are NOT written
+  //    here — set_job_status RPC owns them (actor-validated), so a tech
+  //    PIN can close a job without edit_jobs and nobody bypasses the
+  //    close_jobs permission through the generic diff.
   for (const job of next.jobs) {
     const old = prev.jobs.find((x) => x.id === job.id);
     if (old && JSON.stringify(old) !== JSON.stringify(job)) {
+      if (old.number === job.number && old.customerId === job.customerId && old.note === job.note) continue;
       const { error } = await sb.from("jobs").update({
         number: job.number,
         customer_id: job.customerId || null,
-        status: job.status,
         note: job.note,
       }).eq("business_id", businessId).eq("id", job.id);
       must(error);
@@ -538,4 +567,30 @@ export async function liveRemoveMember(
   });
   if (error) throw pinMigrationHint(error);
   return str(data) || "deactivated";
+}
+
+/** Close out / reopen a job as the PIN actor. Server validates the
+ *  actor's close_jobs permission and stamps closed_by/at. Pre-migration
+ *  fallback: direct status update under the device login (RLS edit_jobs)
+ *  so closing still works; returns "fallback" so the UI can say the
+ *  migration is needed for tech PINs + closed-by recording. */
+export async function liveSetJobStatus(
+  sb: SupabaseClient, businessId: string, jobId: string,
+  status: "open" | "done", actorMembershipId: string,
+): Promise<"rpc" | "fallback"> {
+  const { error } = await sb.rpc("set_job_status", {
+    p_business_id: businessId, p_job_id: jobId, p_status: status,
+    p_actor_membership_id: actorMembershipId,
+  });
+  if (!error) return "rpc";
+  const msg = String((error as { message?: string }).message ?? "");
+  const code = String((error as { code?: string }).code ?? "");
+  if (code !== "PGRST202" && !/could not find the function/i.test(msg)) throw error;
+  const { error: updError } = await sb.from("jobs").update({ status })
+    .eq("business_id", businessId).eq("id", jobId);
+  if (updError) {
+    throw new Error(
+      "Closing jobs as a tech needs a one-time database update: run supabase/migration-tech-close-jobs.sql in the Supabase SQL Editor, then try again.");
+  }
+  return "fallback";
 }
