@@ -3,27 +3,47 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Scanner from "./Scanner";
 import { seedState } from "@/lib/seed";
 import { applyMovement, findPartByCode, newIdempotencyKey, onHand } from "@/lib/store";
-import { getSupabase, isSupabaseConfigured, subscribeBusiness, applyMovementRpc } from "@/lib/supabase";
+import { getSupabase, isSupabaseConfigured, subscribeBusiness, applyMovementRpc, supabaseConfigError } from "@/lib/supabase";
 import {
-  friendlyError, liveAddJob, liveAddPart, loadLiveState, loadMyMembership,
-  persistStateDiff, LiveContext,
+  friendlyError, liveAddJob, liveAddListOption, liveAddPart, loadLiveState,
+  loadMyMembership, persistStateDiff, LiveContext,
 } from "@/lib/live";
 import {
-  ALL_PERMISSIONS, AppState, ListOption, Member, MovementType, Part, Permission, Role,
+  ALL_PERMISSIONS, AppState, DEFAULT_PERMISSIONS, Job, ListOption, Location,
+  Member, MovementType, Part, Permission, Role,
 } from "@/lib/types";
 
-type Screen = "home" | "parts" | "move" | "jobs" | "reports" | "settings";
+/**
+ * Two use cases, one app (mirrors the Material Inventory MRP space):
+ *  - Admin view (desktop-first): dashboard, parts master, locations, jobs,
+ *    reports, settings control panel. For owner/admin/parts roles.
+ *  - Tech view (phone-first): find a part, see where it is, issue to a job,
+ *    transfer, return — big targets, bottom nav, one-handed.
+ * Techs always land in Tech view; other roles can switch. Data behavior is
+ * unchanged: live mode writes through Supabase (movements only via RPC),
+ * demo mode is local seeded data with PIN roster.
+ */
+type Screen = "dashboard" | "parts" | "locations" | "move" | "jobs" | "reports" | "settings" | "find";
+type ViewMode = "admin" | "tech";
 type LiveStatus = "checking" | "login" | "loading" | "ready" | "no-business" | "error";
+type ListKey = "categories" | "units" | "suppliers" | "customers";
 const LS_KEY = "mrp-pilot-demo-v1";
+const LS_VIEW = "mrp-pilot-view-v1";
 const uid = (p: string) => `${p}-${Math.random().toString(36).slice(2, 9)}`;
+const money = (n: number) => `$${n.toLocaleString(undefined, { maximumFractionDigits: 0 })}`;
+const money2 = (n: number) => `$${(Number(n) || 0).toFixed(2)}`;
+const qtyFmt = (n: number) => (Number.isInteger(n) ? String(n) : String(Math.round(n * 1000) / 1000));
 
 export default function App() {
   const [state, setStateRaw] = useState<AppState>(() => seedState());
   const [user, setUser] = useState<Member | null>(null);
-  const [screen, setScreen] = useState<Screen>("home");
+  const [screen, setScreen] = useState<Screen>("dashboard");
+  const [viewMode, setViewMode] = useState<ViewMode | null>(null);
   const [toast, setToast] = useState("");
   const [scanning, setScanning] = useState<null | { title: string; onCode: (c: string) => void }>(null);
   const [hydrated, setHydrated] = useState(false);
+  const [detailPartId, setDetailPartId] = useState<string | null>(null);
+  const [partFormOpen, setPartFormOpen] = useState(false);
 
   // --- Live mode (Supabase env vars set): shared data via Supabase Auth.
   const [liveStatus, setLiveStatus] = useState<LiveStatus>("checking");
@@ -33,7 +53,18 @@ export default function App() {
   const stateRef = useRef(state);
   useEffect(() => { stateRef.current = state; }, [state]);
 
-  const say = (msg: string) => { setToast(msg); window.setTimeout(() => setToast(""), 5000); };
+  const say = useCallback((msg: string) => {
+    setToast(msg);
+    window.setTimeout(() => setToast(""), 6000);
+  }, []);
+  const safeSignOut = () => {
+    try { void getSupabase()?.auth.signOut().catch(() => {}); } catch { /* ignore */ }
+    liveCtxRef.current = null;
+    setLiveCtx(null);
+    setUser(null);
+    setDetailPartId(null);
+    if (isSupabaseConfigured) setLiveStatus("login");
+  };
 
   /** Re-read the whole business dataset from the server (server wins). */
   const refreshLive = useCallback(async () => {
@@ -45,7 +76,7 @@ export default function App() {
     } catch (e) {
       say(friendlyError(e));
     }
-  }, []);
+  }, [say]);
   const refreshLiveRef = useRef(refreshLive);
   useEffect(() => { refreshLiveRef.current = refreshLive; }, [refreshLive]);
 
@@ -56,7 +87,7 @@ export default function App() {
    * and then re-fetches server truth, so a failed or rejected write
    * never leaves the screen showing data the database doesn't have.
    */
-  function applyState(next: AppState) {
+  const applyState = useCallback((next: AppState) => {
     const prev = stateRef.current;
     stateRef.current = next;
     setStateRaw(next);
@@ -66,13 +97,17 @@ export default function App() {
     void persistStateDiff(sb, ctx.businessId, prev, next)
       .then(() => void refreshLiveRef.current())
       .catch((e: unknown) => { say(friendlyError(e)); void refreshLiveRef.current(); });
-  }
+  }, [say]);
 
   // Live-mode sign-in: resolve the session to a business membership.
   useEffect(() => {
     if (!isSupabaseConfigured) return;
     const sb = getSupabase();
-    if (!sb) return;
+    if (!sb) {
+      setLiveError("Could not create the Supabase client. Check the env vars in Vercel, then redeploy.");
+      setLiveStatus("error");
+      return;
+    }
     let cancelled = false;
     let loadingFor: string | null = null;
     async function handleSession(sessionUserId: string | null) {
@@ -99,6 +134,7 @@ export default function App() {
         liveCtxRef.current = ctx;
         setLiveCtx(ctx);
         setUser(ctx.member);
+        setScreen(ctx.member.role === "tech" ? "find" : "dashboard");
         setStateRaw(await loadLiveState(sb!, ctx.businessId));
         if (cancelled) return;
         setLiveStatus("ready");
@@ -109,11 +145,26 @@ export default function App() {
         setLiveStatus("error");
       }
     }
-    void sb.auth.getSession().then(({ data }) => { if (!cancelled) void handleSession(data.session?.user.id ?? null); });
-    const { data: listener } = sb.auth.onAuthStateChange((_event, session) => {
-      void handleSession(session?.user.id ?? null);
-    });
-    return () => { cancelled = true; listener.subscription.unsubscribe(); };
+    sb.auth.getSession()
+      .then(({ data, error }) => {
+        if (cancelled) return;
+        if (error) throw error;
+        return handleSession(data.session?.user.id ?? null);
+      })
+      .catch((e: unknown) => {
+        if (cancelled) return;
+        setLiveError(friendlyError(e));
+        setLiveStatus("error");
+      });
+    let listener: { subscription: { unsubscribe: () => void } } | null = null;
+    try {
+      listener = sb.auth.onAuthStateChange((_event, session) => {
+        void handleSession(session?.user.id ?? null).catch((e: unknown) => {
+          if (!cancelled) { setLiveError(friendlyError(e)); setLiveStatus("error"); }
+        });
+      }).data;
+    } catch { /* session check above still drives sign-in */ }
+    return () => { cancelled = true; try { listener?.subscription.unsubscribe(); } catch { /* ignore */ } };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -130,10 +181,41 @@ export default function App() {
 
   // Demo mode persistence (local only; shared data arrives with Supabase).
   useEffect(() => {
+    try {
+      const v = localStorage.getItem(LS_VIEW);
+      if (v === "admin" || v === "tech") setViewMode(v);
+    } catch { /* ignore */ }
     if (isSupabaseConfigured) { setHydrated(true); return; }
     try {
       const raw = localStorage.getItem(LS_KEY);
-      if (raw) setStateRaw(JSON.parse(raw) as AppState);
+      if (raw) {
+        const parsed = JSON.parse(raw) as Partial<AppState>;
+        const seed = seedState();
+        const arr = <T,>(v: unknown, fallback: T[]): T[] => (Array.isArray(v) ? (v as T[]) : fallback);
+        if (parsed && typeof parsed === "object") {
+          setStateRaw({
+            ...seed,
+            businessName: typeof parsed.businessName === "string" ? parsed.businessName : seed.businessName,
+            members: arr(parsed.members, seed.members),
+            categories: arr(parsed.categories, seed.categories),
+            units: arr(parsed.units, seed.units),
+            suppliers: arr(parsed.suppliers, seed.suppliers),
+            customers: arr(parsed.customers, seed.customers),
+            locations: arr(parsed.locations, seed.locations),
+            parts: arr(parsed.parts, seed.parts),
+            stock: arr(parsed.stock, seed.stock),
+            jobs: arr(parsed.jobs, seed.jobs),
+            jobLines: arr(parsed.jobLines, seed.jobLines),
+            movements: arr(parsed.movements, seed.movements),
+            permissions: parsed.permissions && typeof parsed.permissions === "object"
+              ? { ...seed.permissions, ...parsed.permissions }
+              : seed.permissions,
+            allowNegative: parsed.allowNegative === true,
+            defaultCategoryId: typeof parsed.defaultCategoryId === "string" ? parsed.defaultCategoryId : seed.defaultCategoryId,
+            defaultUnitId: typeof parsed.defaultUnitId === "string" ? parsed.defaultUnitId : seed.defaultUnitId,
+          });
+        }
+      }
     } catch { /* seed stands */ }
     setHydrated(true);
   }, []);
@@ -143,53 +225,28 @@ export default function App() {
     }
   }, [state, hydrated]);
 
-  const can = (p: Permission) => !!user && (state.permissions[user.role] ?? []).includes(p);
-  const nameOf = (list: ListOption[], id: string) => list.find((o) => o.id === id)?.name ?? "—";
-  const locCode = (id: string | null) => state.locations.find((l) => l.id === id)?.code ?? "—";
+  const can = useCallback(
+    (p: Permission) => !!user && (state.permissions[user.role] ?? []).includes(p),
+    [state.permissions, user],
+  );
+  const nameOf = useCallback(
+    (list: ListOption[], id: string) => list.find((o) => o.id === id)?.name ?? "—",
+    [],
+  );
+  const locCode = useCallback(
+    (id: string | null) => state.locations.find((l) => l.id === id)?.code ?? "—",
+    [state.locations],
+  );
 
-  async function doMovement(type: MovementType, partId: string, qty: number,
-    from: string | null, to: string | null, jobId: string | null) {
-    if (!user) return;
-    const part = state.parts.find((p) => p.id === partId);
-    if (liveCtx) {
-      // Live mode: the RPC is the only way stock changes. It validates
-      // on-hand at commit and rejects with "Only X left at ..." when
-      // another user took the last units first.
-      try {
-        await applyMovementRpc({
-          businessId: liveCtx.businessId, type, partId, qty,
-          fromLocationId: from, toLocationId: to, jobId,
-          idempotencyKey: newIdempotencyKey(),
-        });
-        say(`${type.replace("_", " ")}: ${qty} × ${part?.partNumber ?? ""} recorded for ${user.name}.`);
-        await refreshLive();
-      } catch (e) {
-        say(friendlyError(e));
-      }
-      return;
-    }
-    const result = applyMovement(state, {
-      type, partId, qty, fromLocationId: from, toLocationId: to, jobId,
-      userId: user.id, userName: user.name, idempotencyKey: newIdempotencyKey(),
-    });
-    if (!result.ok) { say(result.error); return; }
-    applyState(result.state);
-    say(`${type.replace("_", " ")}: ${qty} × ${part?.partNumber ?? ""} recorded for ${user.name}.`);
-  }
+  const effectiveView: ViewMode = !user || user.role === "tech" ? "tech" : (viewMode ?? "admin");
+  const switchView = (v: ViewMode) => {
+    setViewMode(v);
+    try { localStorage.setItem(LS_VIEW, v); } catch { /* ignore */ }
+    setScreen(v === "tech" ? "find" : "dashboard");
+    setDetailPartId(null);
+  };
 
-  /** Scan anywhere: known code opens the part flow, unknown code = scan-to-add. */
-  function handleScannedCode(code: string) {
-    setScanning(null);
-    const part = findPartByCode(state, code);
-    if (part) { setScreen("move"); say(`Found ${part.partNumber} — ${part.description}. Pick the movement below.`); setMovePartId(part.id); }
-    else {
-      setNewPart({ partNumber: code, barcode: code, description: "", categoryId: state.defaultCategoryId, unitId: state.defaultUnitId, supplierId: state.suppliers[0]?.id ?? "", cost: 0, reorderPoint: 0, openingQty: 0, openingLocationId: state.locations[0]?.id ?? "" });
-      setScreen("parts");
-      say(`New barcode ${code} — add the part details to create it.`);
-    }
-  }
-
-  // --- Move screen state
+  // --- Move form state (shared by admin Move screen and tech flow)
   const [moveType, setMoveType] = useState<MovementType>("issue");
   const [movePartId, setMovePartId] = useState("");
   const [moveQty, setMoveQty] = useState(1);
@@ -197,36 +254,163 @@ export default function App() {
   const [moveTo, setMoveTo] = useState("");
   const [moveJobId, setMoveJobId] = useState("");
 
-  // --- New part state (also used by scan-to-add)
-  const [newPart, setNewPart] = useState({
-    partNumber: "", barcode: "", description: "", categoryId: "", unitId: "",
-    supplierId: "", cost: 0, reorderPoint: 0, openingQty: 0, openingLocationId: "",
-  });
-  const [partSearch, setPartSearch] = useState("");
-  const [supplierFilter, setSupplierFilter] = useState("");
+  const startMove = useCallback((type: MovementType, partId = "", from = "", jobId = "") => {
+    setMoveType(type);
+    if (partId) setMovePartId(partId);
+    setMoveFrom(from);
+    setMoveTo("");
+    if (jobId) setMoveJobId(jobId);
+    setMoveQty(1);
+    setDetailPartId(null);
+    setScreen("move");
+  }, []);
+
+  async function doMovement(): Promise<boolean> {
+    if (!user) return false;
+    const part = state.parts.find((p) => p.id === movePartId);
+    if (!part) { say("Choose or scan a part first."); return false; }
+    if (!(moveQty > 0)) { say("Quantity must be greater than zero."); return false; }
+    if (moveType === "issue" && !moveJobId) { say("Pick the job this part is for."); return false; }
+    if ((moveType === "issue" || moveType === "transfer") && !moveFrom) { say("Pick where the part is coming from."); return false; }
+    if ((moveType === "check_in" || moveType === "return" || moveType === "transfer" || moveType === "count") && !moveTo) {
+      say("Pick the destination location."); return false;
+    }
+    if (moveType === "transfer" && moveFrom === moveTo) { say("Transfer needs two different locations."); return false; }
+    const from = moveFrom || null;
+    const to = moveTo || null;
+    const jobId = moveType === "issue" || moveType === "return" ? moveJobId || null : null;
+    const label = `${moveType.replace("_", " ")}: ${qtyFmt(moveQty)} × ${part.partNumber}`;
+    if (liveCtx) {
+      try {
+        await applyMovementRpc({
+          businessId: liveCtx.businessId, type: moveType, partId: movePartId, qty: moveQty,
+          fromLocationId: from, toLocationId: to, jobId,
+          idempotencyKey: newIdempotencyKey(),
+        });
+        say(`${label} recorded for ${user.name}.`);
+        await refreshLive();
+        return true;
+      } catch (e) {
+        say(friendlyError(e));
+        return false;
+      }
+    }
+    const result = applyMovement(state, {
+      type: moveType, partId: movePartId, qty: moveQty, fromLocationId: from,
+      toLocationId: to, jobId, userId: user.id, userName: user.name,
+      idempotencyKey: newIdempotencyKey(),
+    });
+    if (!result.ok) { say(result.error); return false; }
+    applyState(result.state);
+    say(`${label} recorded for ${user.name}.`);
+    return true;
+  }
+
+  /** Scan anywhere: known code opens the part, unknown code = scan-to-add. */
+  const handleScannedCode = useCallback((code: string) => {
+    setScanning(null);
+    const s = stateRef.current;
+    const part = findPartByCode(s, code);
+    if (part) {
+      setDetailPartId(part.id);
+      say(`Found ${part.partNumber} — ${part.description}.`);
+    } else if ((s.permissions[user?.role ?? "tech"] ?? []).includes("edit_parts")) {
+      setScreen("parts");
+      setPartFormOpen(true);
+      setScanSeed({ partNumber: code, barcode: code });
+      say(`New barcode ${code} — add the part details to create it.`);
+    } else {
+      say(`Barcode ${code} isn't in the system yet — ask Parts/Admin to add it.`);
+    }
+  }, [say, user]);
+  const [scanSeed, setScanSeed] = useState<{ partNumber: string; barcode: string } | null>(null);
+
+  const openScanner = useCallback((title: string, onCode?: (c: string) => void) => {
+    setScanning({ title, onCode: onCode ?? handleScannedCode });
+  }, [handleScannedCode]);
+
+  /** Resolve a dropdown value, creating the entry first if it's add-new. */
+  const resolveListOption = useCallback(async (key: ListKey, idOrNew: string, newName: string): Promise<string> => {
+    if (idOrNew !== "__new") return idOrNew;
+    const name = newName.trim();
+    if (!name) throw new Error("Type a name for the new entry, or pick an existing one.");
+    const existing = stateRef.current[key].find((o) => o.name.toLowerCase() === name.toLowerCase());
+    if (existing) return existing.id;
+    const ctx = liveCtxRef.current;
+    const sb = getSupabase();
+    if (ctx && sb) {
+      const id = await liveAddListOption(sb, ctx.businessId, key, name);
+      await refreshLiveRef.current();
+      return id;
+    }
+    const id = uid(key.slice(0, 3));
+    applyState({ ...stateRef.current, [key]: [...stateRef.current[key], { id, name }] });
+    return id;
+  }, [applyState]);
 
   const lowStock = useMemo(
     () => state.parts.filter((p) => onHand(state, p.id) <= p.reorderPoint),
-    [state]
+    [state],
   );
   const inventoryValue = useMemo(
-    () => state.parts.reduce((a, p) => a + onHand(state, p.id) * p.cost, 0),
-    [state]
+    () => state.parts.reduce((a, p) => a + onHand(state, p.id) * (Number(p.cost) || 0), 0),
+    [state],
   );
+  const shortages = useMemo(() => {
+    const openJobIds = new Set(state.jobs.filter((j) => j.status === "open").map((j) => j.id));
+    return state.jobLines
+      .filter((l) => openJobIds.has(l.jobId))
+      .map((l) => {
+        const issued = state.movements
+          .filter((m) => m.jobId === l.jobId && m.partId === l.partId && m.type === "issue")
+          .reduce((a, m) => a + m.qty, 0)
+          - state.movements
+            .filter((m) => m.jobId === l.jobId && m.partId === l.partId && m.type === "return")
+            .reduce((a, m) => a + m.qty, 0);
+        const stillNeeded = Math.max(0, l.qtyPlanned - issued);
+        const have = onHand(state, l.partId);
+        return { line: l, issued, stillNeeded, have, short: Math.max(0, stillNeeded - have) };
+      })
+      .filter((x) => x.short > 0);
+  }, [state]);
+  const highRunners = useMemo(() => {
+    const since = Date.now() - 90 * 24 * 3600 * 1000;
+    const byPart = new Map<string, number>();
+    for (const m of state.movements) {
+      if (m.type === "issue" && new Date(m.createdAt).getTime() >= since) {
+        byPart.set(m.partId, (byPart.get(m.partId) ?? 0) + m.qty);
+      }
+    }
+    return [...byPart.entries()]
+      .map(([partId, qty]) => ({ part: state.parts.find((p) => p.id === partId), qty }))
+      .filter((x): x is { part: Part; qty: number } => !!x.part)
+      .sort((a, b) => b.qty - a.qty)
+      .slice(0, 8);
+  }, [state]);
 
-  // --- Live-mode screens (before the PIN login, which is demo-only) ---
+  if (supabaseConfigError) {
+    return (
+      <div className="shell narrow">
+        <h1>MRP Pilot</h1>
+        <h2>Supabase configuration problem</h2>
+        <p className="notice">{supabaseConfigError}</p>
+        <p className="muted">
+          In Vercel: Project → Settings → Environment Variables. The URL must be
+          https://&lt;project-ref&gt;.supabase.co with no path or quotes, and the key
+          must be the anon public key (Supabase → Project Settings → API) — not
+          the service_role key. Env vars are baked in at build time, so redeploy
+          after fixing them (Deployments → ⋯ → Redeploy).
+        </p>
+        <button className="btn primary" onClick={() => window.location.reload()}>Reload</button>
+      </div>
+    );
+  }
+
   if (isSupabaseConfigured) {
     if (liveStatus === "checking" || liveStatus === "loading") {
-      return (
-        <div className="shell narrow">
-          <h1>MRP Pilot</h1>
-          <p className="muted">Loading your business…</p>
-        </div>
-      );
+      return <div className="shell narrow"><h1>MRP Pilot</h1><p className="muted">Loading your business…</p></div>;
     }
-    if (liveStatus === "login") {
-      return <EmailLogin />;
-    }
+    if (liveStatus === "login") return <EmailLogin />;
     if (liveStatus === "no-business") {
       return (
         <div className="shell narrow">
@@ -239,7 +423,7 @@ export default function App() {
             step 1.5), or ask the owner to add a membership row for you, then
             sign in again.
           </p>
-          <button className="btn" onClick={() => void getSupabase()?.auth.signOut()}>Sign out</button>
+          <button className="btn" onClick={safeSignOut}>Sign out</button>
         </div>
       );
     }
@@ -248,286 +432,1800 @@ export default function App() {
         <div className="shell narrow">
           <h1>MRP Pilot</h1>
           <p className="notice">{liveError || "Could not load your business."}</p>
-          <button className="btn" onClick={() => void getSupabase()?.auth.signOut()}>Sign out and try again</button>
+          <p className="muted">
+            Check the phone has signal/Wi-Fi and that the Supabase project is
+            running, then try again. If this mentions permission denied, run
+            supabase/fix-grants.sql in the SQL Editor.
+          </p>
+          <div className="row">
+            <button className="btn primary" onClick={() => window.location.reload()}>Try again</button>
+            <button className="btn" onClick={safeSignOut}>Sign out</button>
+          </div>
         </div>
       );
     }
   }
 
-  if (!user) return <PinLogin state={state} onLogin={(m) => { setUser(m); setScreen("home"); }} />;
+  if (!user) {
+    return (
+      <PinLogin state={state} onLogin={(m) => {
+        setUser(m);
+        setScreen(m.role === "tech" ? "find" : "dashboard");
+      }} />
+    );
+  }
 
-  const nav: { id: Screen; label: string; show: boolean }[] = [
-    { id: "home", label: "Home", show: true },
-    { id: "parts", label: "Parts", show: true },
-    { id: "move", label: "Move", show: true },
-    { id: "jobs", label: "Jobs", show: true },
-    { id: "reports", label: "Reports", show: can("see_reports") },
-    { id: "settings", label: "Settings", show: can("manage_settings") },
-  ];
+  const shared = {
+    state, user, can, nameOf, locCode, say, applyState, openScanner,
+    startMove, setDetailPartId, lowStock, inventoryValue, shortages, highRunners,
+    live: !!liveCtx, liveCtx, refreshLive, resolveListOption, stateRef,
+  };
 
   return (
-    <div className="shell">
+    <div className={`app ${effectiveView}`}>
       <header className="topbar">
-        <div>
+        <div className="brand">
           <strong>{state.businessName}</strong>
           {isSupabaseConfigured
             ? <span className="badge live">LIVE — shared data</span>
             : <span className="badge">DEMO MODE — local data only</span>}
         </div>
-        <div className="row">
-          <span className="muted">{user.name} · {user.role}</span>
-          <button className="btn ghost" onClick={() => {
-            if (liveCtx) void getSupabase()?.auth.signOut();
-            setUser(null);
-          }}>{liveCtx ? "Sign out" : "Switch / lock"}</button>
+        <div className="row top-actions">
+          {user.role !== "tech" && (
+            <div className="segmented" role="tablist" aria-label="View">
+              <button className={effectiveView === "admin" ? "seg active" : "seg"} onClick={() => switchView("admin")}>Admin</button>
+              <button className={effectiveView === "tech" ? "seg active" : "seg"} onClick={() => switchView("tech")}>Tech</button>
+            </div>
+          )}
+          <span className="muted user-chip">{user.name} · {user.role}</span>
+          <button className="btn ghost" onClick={() => { if (liveCtx) safeSignOut(); else setUser(null); }}>
+            {liveCtx ? "Sign out" : "Switch / lock"}
+          </button>
         </div>
       </header>
 
-      <nav className="nav">
-        {nav.filter((n) => n.show).map((n) => (
-          <button key={n.id} className={screen === n.id ? "btn primary" : "btn"} onClick={() => setScreen(n.id)}>{n.label}</button>
-        ))}
-        <button className="btn scan" onClick={() => setScanning({ title: "Scan a part", onCode: handleScannedCode })}>Scan</button>
-      </nav>
-
-      {toast && <p className="toast" role="status">{toast}</p>}
-
-      {screen === "home" && (
-        <main>
-          <div className="cards">
-            <div className="card"><h3>{state.parts.length}</h3><p>Parts</p></div>
-            <div className="card"><h3>{lowStock.length}</h3><p>At / below reorder point</p></div>
-            {can("see_costs") && <div className="card"><h3>${inventoryValue.toLocaleString(undefined, { maximumFractionDigits: 0 })}</h3><p>Inventory value</p></div>}
-            <div className="card"><h3>{state.jobs.filter((j) => j.status === "open").length}</h3><p>Open jobs</p></div>
-          </div>
-          <h2>Low stock</h2>
-          {lowStock.length === 0 ? <p className="muted">Nothing low.</p> : (
-            <ul className="list">{lowStock.map((p) => (
-              <li key={p.id}><strong>{p.partNumber}</strong> {p.description} — {onHand(state, p.id)} on hand (reorder at {p.reorderPoint})</li>
-            ))}</ul>
-          )}
-          <h2>Latest movements</h2>
-          <MovementList state={state} locCode={locCode} limit={8} />
-        </main>
+      {effectiveView === "admin" ? (
+        <AdminShell
+          {...shared}
+          screen={screen} setScreen={setScreen}
+          move={{ moveType, setMoveType, movePartId, setMovePartId, moveQty, setMoveQty, moveFrom, setMoveFrom, moveTo, setMoveTo, moveJobId, setMoveJobId, doMovement }}
+          partFormOpen={partFormOpen} setPartFormOpen={setPartFormOpen}
+          scanSeed={scanSeed} clearScanSeed={() => setScanSeed(null)}
+        />
+      ) : (
+        <TechShell
+          {...shared}
+          screen={screen} setScreen={setScreen}
+          move={{ moveType, setMoveType, movePartId, setMovePartId, moveQty, setMoveQty, moveFrom, setMoveFrom, moveTo, setMoveTo, moveJobId, setMoveJobId, doMovement }}
+        />
       )}
 
-      {screen === "parts" && (
-        <main>
-          <div className="row">
-            <input className="input" placeholder="Search part number, barcode, description" value={partSearch} onChange={(e) => setPartSearch(e.target.value)} />
-            <select className="input" value={supplierFilter} onChange={(e) => setSupplierFilter(e.target.value)}>
-              <option value="">All suppliers</option>
-              {state.suppliers.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
-            </select>
-            <button className="btn scan" onClick={() => setScanning({ title: "Scan to add a part", onCode: handleScannedCode })}>Scan to add</button>
-          </div>
-          <table className="table">
-            <thead><tr><th>Part</th><th>Description</th><th>Category</th><th>Supplier</th><th>On hand</th>{can("see_costs") && <th>Cost</th>}</tr></thead>
-            <tbody>
-              {state.parts
-                .filter((p) => !supplierFilter || p.supplierId === supplierFilter)
-                .filter((p) => `${p.partNumber} ${p.barcode} ${p.description}`.toLowerCase().includes(partSearch.toLowerCase()))
-                .map((p) => (
-                  <tr key={p.id}>
-                    <td><strong>{p.partNumber}</strong><br /><span className="muted">{p.barcode}</span></td>
-                    <td>{p.description}</td>
-                    <td>{nameOf(state.categories, p.categoryId)}</td>
-                    <td>{nameOf(state.suppliers, p.supplierId)}</td>
-                    <td>{onHand(state, p.id)} {nameOf(state.units, p.unitId)}</td>
-                    {can("see_costs") && <td>${p.cost.toFixed(2)}</td>}
-                  </tr>
-                ))}
-            </tbody>
-          </table>
-
-          {can("edit_parts") && (
-            <section className="panel">
-              <h2>Add a part</h2>
-              <div className="grid">
-                <label>Part number<input className="input" value={newPart.partNumber} onChange={(e) => setNewPart({ ...newPart, partNumber: e.target.value })} /></label>
-                <label>Barcode<input className="input" value={newPart.barcode} onChange={(e) => setNewPart({ ...newPart, barcode: e.target.value })} /></label>
-                <label>Description<input className="input" value={newPart.description} onChange={(e) => setNewPart({ ...newPart, description: e.target.value })} /></label>
-                <label>Category<select className="input" value={newPart.categoryId || state.defaultCategoryId} onChange={(e) => setNewPart({ ...newPart, categoryId: e.target.value })}>{state.categories.map((o) => <option key={o.id} value={o.id}>{o.name}</option>)}</select></label>
-                <label>Unit<select className="input" value={newPart.unitId || state.defaultUnitId} onChange={(e) => setNewPart({ ...newPart, unitId: e.target.value })}>{state.units.map((o) => <option key={o.id} value={o.id}>{o.name}</option>)}</select></label>
-                <label>Supplier<select className="input" value={newPart.supplierId} onChange={(e) => setNewPart({ ...newPart, supplierId: e.target.value })}>{state.suppliers.map((o) => <option key={o.id} value={o.id}>{o.name}</option>)}</select></label>
-                <label>Cost<input className="input" type="number" min="0" step="0.01" value={newPart.cost} onChange={(e) => setNewPart({ ...newPart, cost: Number(e.target.value) })} /></label>
-                <label>Reorder point<input className="input" type="number" min="0" value={newPart.reorderPoint} onChange={(e) => setNewPart({ ...newPart, reorderPoint: Number(e.target.value) })} /></label>
-                <label>Opening stock<input className="input" type="number" min="0" value={newPart.openingQty} onChange={(e) => setNewPart({ ...newPart, openingQty: Number(e.target.value) })} /></label>
-                <label>Opening location<select className="input" value={newPart.openingLocationId} onChange={(e) => setNewPart({ ...newPart, openingLocationId: e.target.value })}>{state.locations.map((l) => <option key={l.id} value={l.id}>{l.code} — {l.name}</option>)}</select></label>
-              </div>
-              <button className="btn primary" onClick={() => {
-                if (!newPart.partNumber.trim()) { say("Part number is required."); return; }
-                if (newPart.barcode && state.parts.some((p) => p.barcode === newPart.barcode)) { say("That barcode already belongs to another part."); return; }
-                const part: Part = {
-                  id: uid("p"), partNumber: newPart.partNumber.trim(), barcode: newPart.barcode.trim(),
-                  description: newPart.description.trim(),
-                  categoryId: newPart.categoryId || state.defaultCategoryId,
-                  unitId: newPart.unitId || state.defaultUnitId,
-                  supplierId: newPart.supplierId || state.suppliers[0]?.id || "",
-                  cost: newPart.cost, reorderPoint: newPart.reorderPoint, leadTimeDays: 0,
-                };
-                if (liveCtx) {
-                  // Live mode: insert the part row, then opening stock via
-                  // the movement RPC — never a direct stock write.
-                  const sb = getSupabase();
-                  if (!sb) { say("Supabase is not configured."); return; }
-                  void liveAddPart(sb, liveCtx.businessId, {
-                    partNumber: part.partNumber, barcode: part.barcode,
-                    description: part.description, categoryId: part.categoryId,
-                    unitId: part.unitId, supplierId: part.supplierId,
-                    cost: part.cost, reorderPoint: part.reorderPoint,
-                    openingQty: newPart.openingQty, openingLocationId: newPart.openingLocationId,
-                  }).then(async () => {
-                    setNewPart({ partNumber: "", barcode: "", description: "", categoryId: "", unitId: "", supplierId: "", cost: 0, reorderPoint: 0, openingQty: 0, openingLocationId: "" });
-                    say(`Part ${part.partNumber} added${newPart.openingQty ? ` with ${newPart.openingQty} opening stock` : ""}.`);
-                    await refreshLive();
-                  }).catch((e: unknown) => say(friendlyError(e)));
-                  return;
-                }
-                let next: AppState = { ...state, parts: [...state.parts, part] };
-                if (newPart.openingQty > 0 && newPart.openingLocationId) {
-                  const r = applyMovement(next, {
-                    type: "check_in", partId: part.id, qty: newPart.openingQty,
-                    toLocationId: newPart.openingLocationId, userId: user.id, userName: user.name,
-                    idempotencyKey: newIdempotencyKey(), note: "Opening stock",
-                  });
-                  if (r.ok) next = r.state;
-                }
-                applyState(next);
-                setNewPart({ partNumber: "", barcode: "", description: "", categoryId: "", unitId: "", supplierId: "", cost: 0, reorderPoint: 0, openingQty: 0, openingLocationId: "" });
-                say(`Part ${part.partNumber} added${newPart.openingQty ? ` with ${newPart.openingQty} opening stock` : ""}.`);
-              }}>Add part</button>
-            </section>
-          )}
-        </main>
+      {detailPartId && (
+        <PartDetail
+          {...shared}
+          partId={detailPartId}
+          onClose={() => setDetailPartId(null)}
+        />
       )}
+      {toast && <div className="toast" role="status">{toast}</div>}
+      {scanning && <Scanner title={scanning.title} onCode={scanning.onCode} onClose={() => setScanning(null)} />}
+    </div>
+  );
+}
 
-      {screen === "move" && (
-        <main>
-          <h2>Check parts in / out</h2>
-          <div className="row">
-            {([
-              ["issue", "Issue to job", can("issue")],
-              ["check_in", "Check in", can("receive")],
-              ["return", "Return", can("issue")],
-              ["transfer", "Transfer", can("transfer")],
-              ["count", "Count", can("count")],
-            ] as [MovementType, string, boolean][]).filter(([, , ok]) => ok).map(([t, label]) => (
-              <button key={t} className={moveType === t ? "btn primary" : "btn"} onClick={() => setMoveType(t)}>{label}</button>
-            ))}
-            <button className="btn scan" onClick={() => setScanning({
-              title: "Scan part for movement",
-              onCode: (code) => {
-                setScanning(null);
-                const part = findPartByCode(state, code);
-                if (part) { setMovePartId(part.id); say(`Selected ${part.partNumber}.`); }
-                else handleScannedCode(code);
-              },
-            })}>Scan part</button>
-          </div>
-          <div className="grid">
-            <label>Part<select className="input" value={movePartId} onChange={(e) => setMovePartId(e.target.value)}>
-              <option value="">Choose a part…</option>
-              {state.parts.map((p) => <option key={p.id} value={p.id}>{p.partNumber} — {p.description} ({onHand(state, p.id)} on hand)</option>)}
-            </select></label>
-            <label>{moveType === "count" ? "Counted qty on hand" : "Quantity"}<input className="input" type="number" min="0" value={moveQty} onChange={(e) => setMoveQty(Number(e.target.value))} /></label>
-            {(moveType === "issue" || moveType === "transfer") && (
-              <label>From location<select className="input" value={moveFrom} onChange={(e) => setMoveFrom(e.target.value)}>
-                <option value="">Choose…</option>
-                {state.locations.map((l) => <option key={l.id} value={l.id}>{l.code} — {l.name}</option>)}
-              </select></label>
-            )}
-            {(moveType === "check_in" || moveType === "return" || moveType === "transfer" || moveType === "count") && (
-              <label>{moveType === "transfer" ? "To location" : "Location"}<select className="input" value={moveTo} onChange={(e) => setMoveTo(e.target.value)}>
-                <option value="">Choose…</option>
-                {state.locations.map((l) => <option key={l.id} value={l.id}>{l.code} — {l.name}</option>)}
-              </select></label>
-            )}
-            {moveType === "issue" && (
-              <label>Job<select className="input" value={moveJobId} onChange={(e) => setMoveJobId(e.target.value)}>
-                <option value="">Choose a job…</option>
-                {state.jobs.filter((j) => j.status === "open").map((j) => <option key={j.id} value={j.id}>{j.number} — {j.note}</option>)}
-              </select></label>
-            )}
-          </div>
-          <button className="btn primary" onClick={() => {
-            if (!movePartId) { say("Choose or scan a part first."); return; }
-            doMovement(moveType, movePartId, moveQty,
-              moveFrom || null, moveTo || null, moveType === "issue" ? moveJobId || null : null);
-          }}>Record movement</button>
-          <h2>Recent movements</h2>
-          <MovementList state={state} locCode={locCode} limit={15} />
-        </main>
-      )}
+type Shared = {
+  state: AppState; user: Member; can: (p: Permission) => boolean;
+  nameOf: (list: ListOption[], id: string) => string;
+  locCode: (id: string | null) => string;
+  say: (m: string) => void; applyState: (s: AppState) => void;
+  openScanner: (title: string, onCode?: (c: string) => void) => void;
+  startMove: (type: MovementType, partId?: string, from?: string, jobId?: string) => void;
+  setDetailPartId: (id: string | null) => void;
+  lowStock: Part[]; inventoryValue: number;
+  shortages: { line: AppState["jobLines"][number]; issued: number; stillNeeded: number; have: number; short: number }[];
+  highRunners: { part: Part; qty: number }[];
+  live: boolean; liveCtx: LiveContext | null; refreshLive: () => Promise<void>;
+  resolveListOption: (key: ListKey, idOrNew: string, newName: string) => Promise<string>;
+  stateRef: React.RefObject<AppState>;
+};
+type MoveProps = {
+  moveType: MovementType; setMoveType: (t: MovementType) => void;
+  movePartId: string; setMovePartId: (id: string) => void;
+  moveQty: number; setMoveQty: (n: number) => void;
+  moveFrom: string; setMoveFrom: (id: string) => void;
+  moveTo: string; setMoveTo: (id: string) => void;
+  moveJobId: string; setMoveJobId: (id: string) => void;
+  doMovement: () => Promise<boolean>;
+};
 
-      {screen === "jobs" && (
-        <main>
-          <h2>Jobs</h2>
-          <ul className="list">
-            {state.jobs.map((j) => {
-              const lines = state.movements.filter((m) => m.jobId === j.id && m.type === "issue");
-              const cost = lines.reduce((a, m) => a + m.qty * (state.parts.find((p) => p.id === m.partId)?.cost ?? 0), 0);
-              return (
-                <li key={j.id}>
-                  <strong>{j.number}</strong> · {nameOf(state.customers, j.customerId)} · {j.note} · {j.status}
-                  {can("see_costs") && <> · parts issued ${cost.toFixed(2)}</>}
-                  <ul>{lines.map((m) => <li key={m.id}>{m.qty} × {state.parts.find((p) => p.id === m.partId)?.partNumber} by {m.userName}</li>)}</ul>
+// ============================================================ Admin view
+function AdminShell(props: Shared & {
+  screen: Screen; setScreen: (s: Screen) => void; move: MoveProps;
+  partFormOpen: boolean; setPartFormOpen: (b: boolean) => void;
+  scanSeed: { partNumber: string; barcode: string } | null; clearScanSeed: () => void;
+}) {
+  const { screen, setScreen, can } = props;
+  const nav: { id: Screen; label: string; show: boolean }[] = [
+    { id: "dashboard", label: "Dashboard", show: true },
+    { id: "parts", label: "Parts", show: true },
+    { id: "locations", label: "Locations", show: true },
+    { id: "move", label: "Move", show: true },
+    { id: "jobs", label: "Jobs", show: true },
+    { id: "reports", label: "Reports", show: can("see_reports") },
+    { id: "settings", label: "Settings", show: can("manage_settings") },
+  ];
+  const active = nav.some((n) => n.id === screen && n.show) ? screen : "dashboard";
+  return (
+    <div className="admin-layout">
+      <aside className="sidebar">
+        <nav className="side-nav" aria-label="Admin">
+          {nav.filter((n) => n.show).map((n) => (
+            <button key={n.id} className={active === n.id ? "side-link active" : "side-link"}
+              onClick={() => setScreen(n.id)}>{n.label}</button>
+          ))}
+        </nav>
+        <button className="btn scan big" onClick={() => props.openScanner("Scan a part")}>Scan part</button>
+        <p className="muted small">
+          {props.live ? "Shared live data. Every stock change is a logged movement."
+            : "Demo data lives in this browser only."}
+        </p>
+      </aside>
+      <main className="content">
+        {active === "dashboard" && <Dashboard {...props} />}
+        {active === "parts" && <PartsAdmin {...props} />}
+        {active === "locations" && <LocationsAdmin {...props} />}
+        {active === "move" && (
+          <>
+            <h1>Move parts</h1>
+            <MoveForm {...props} move={props.move} tech={false} />
+            <h2>Recent movements</h2>
+            <MovementList state={props.state} locCode={props.locCode} limit={20} />
+          </>
+        )}
+        {active === "jobs" && <JobsAdmin {...props} />}
+        {active === "reports" && can("see_reports") && <Reports {...props} />}
+        {active === "settings" && can("manage_settings") && <Settings {...props} />}
+      </main>
+    </div>
+  );
+}
+
+function Dashboard(props: Shared & { setScreen: (s: Screen) => void; setPartFormOpen: (b: boolean) => void }) {
+  const { state, can, lowStock, inventoryValue, shortages, highRunners } = props;
+  const openJobs = state.jobs.filter((j) => j.status === "open");
+  return (
+    <>
+      <div className="page-head">
+        <h1>Dashboard</h1>
+        <div className="row">
+          <button className="btn scan" onClick={() => props.openScanner("Scan a part")}>Scan</button>
+          {can("edit_parts") && <button className="btn" onClick={() => { props.setPartFormOpen(true); props.setScreen("parts"); }}>Add part</button>}
+          <button className="btn primary" onClick={() => props.startMove("issue")}>Issue to job</button>
+        </div>
+      </div>
+      <div className="cards">
+        <button className="card stat" onClick={() => props.setScreen("parts")}>
+          <h3>{state.parts.length}</h3><p>Parts in master</p>
+        </button>
+        <button className={`card stat ${lowStock.length ? "warn" : ""}`} onClick={() => props.setScreen("reports")}>
+          <h3>{lowStock.length}</h3><p>At / below reorder point</p>
+        </button>
+        <button className={`card stat ${shortages.length ? "warn" : ""}`} onClick={() => props.setScreen("jobs")}>
+          <h3>{shortages.length}</h3><p>Parts short for open jobs</p>
+        </button>
+        {can("see_costs") && (
+          <div className="card stat"><h3>{money(inventoryValue)}</h3><p>Inventory value on hand</p></div>
+        )}
+        <button className="card stat" onClick={() => props.setScreen("jobs")}>
+          <h3>{openJobs.length}</h3><p>Open jobs</p>
+        </button>
+        <button className="card stat" onClick={() => props.setScreen("locations")}>
+          <h3>{state.locations.length}</h3><p>Locations</p>
+        </button>
+      </div>
+
+      <div className="two-col">
+        <section className="panel">
+          <h2>Low stock — reorder</h2>
+          {lowStock.length === 0 ? <p className="muted">Nothing at or below its reorder point.</p> : (
+            <ul className="list">
+              {lowStock.slice(0, 10).map((p) => (
+                <li key={p.id}>
+                  <button className="linklike" onClick={() => props.setDetailPartId(p.id)}>
+                    <strong>{p.partNumber}</strong>
+                  </button>{" "}
+                  {p.description} — <strong>{qtyFmt(onHand(state, p.id))}</strong> on hand
+                  (reorder at {qtyFmt(p.reorderPoint)}, {props.nameOf(state.suppliers, p.supplierId)})
                 </li>
+              ))}
+            </ul>
+          )}
+        </section>
+        <section className="panel">
+          <h2>Short for open jobs</h2>
+          {shortages.length === 0 ? <p className="muted">Planned material for open jobs is covered by stock on hand.</p> : (
+            <ul className="list">
+              {shortages.slice(0, 10).map(({ line, stillNeeded, have, short }) => {
+                const part = state.parts.find((p) => p.id === line.partId);
+                const job = state.jobs.find((j) => j.id === line.jobId);
+                return (
+                  <li key={line.id}>
+                    <strong>{part?.partNumber}</strong> for {job?.number}: still needs {qtyFmt(stillNeeded)},
+                    only {qtyFmt(have)} on hand — <strong>short {qtyFmt(short)}</strong>
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+        </section>
+      </div>
+
+      <div className="two-col">
+        <section className="panel">
+          <h2>High-running parts (90 days)</h2>
+          {highRunners.length === 0 ? <p className="muted">No issues recorded yet.</p> : (
+            <ul className="list">
+              {highRunners.map(({ part, qty }) => (
+                <li key={part.id}>
+                  <button className="linklike" onClick={() => props.setDetailPartId(part.id)}>
+                    <strong>{part.partNumber}</strong>
+                  </button>{" "}
+                  {part.description} — {qtyFmt(qty)} issued, {qtyFmt(onHand(state, part.id))} on hand
+                </li>
+              ))}
+            </ul>
+          )}
+        </section>
+        <section className="panel">
+          <h2>Latest movements</h2>
+          <MovementList state={state} locCode={props.locCode} limit={8} />
+        </section>
+      </div>
+    </>
+  );
+}
+
+function PartsAdmin(props: Shared & {
+  partFormOpen: boolean; setPartFormOpen: (b: boolean) => void;
+  scanSeed: { partNumber: string; barcode: string } | null; clearScanSeed: () => void;
+}) {
+  const { state, can } = props;
+  const [search, setSearch] = useState("");
+  const [categoryFilter, setCategoryFilter] = useState("");
+  const [supplierFilter, setSupplierFilter] = useState("");
+  const [onlyLow, setOnlyLow] = useState(false);
+  const rows = state.parts
+    .filter((p) => !categoryFilter || p.categoryId === categoryFilter)
+    .filter((p) => !supplierFilter || p.supplierId === supplierFilter)
+    .filter((p) => !onlyLow || onHand(state, p.id) <= p.reorderPoint)
+    .filter((p) => `${p.partNumber} ${p.barcode} ${p.description}`.toLowerCase().includes(search.trim().toLowerCase()))
+    .sort((a, b) => a.partNumber.localeCompare(b.partNumber));
+  return (
+    <>
+      <div className="page-head">
+        <h1>Parts</h1>
+        <div className="row">
+          <button className="btn scan" onClick={() => props.openScanner("Scan to add or find a part")}>Scan</button>
+          {can("edit_parts") && (
+            <button className="btn primary" onClick={() => { props.clearScanSeed(); props.setPartFormOpen(!props.partFormOpen); }}>
+              {props.partFormOpen ? "Close form" : "Add part"}
+            </button>
+          )}
+        </div>
+      </div>
+
+      {props.partFormOpen && can("edit_parts") && (
+        <PartForm
+          {...props}
+          key={props.scanSeed?.barcode ?? "new"}
+          initial={props.scanSeed ? { partNumber: props.scanSeed.partNumber, barcode: props.scanSeed.barcode } : undefined}
+          onDone={() => { props.setPartFormOpen(false); props.clearScanSeed(); }}
+        />
+      )}
+
+      <div className="toolbar">
+        <input className="input grow" placeholder="Search part number, barcode, description"
+          value={search} onChange={(e) => setSearch(e.target.value)} />
+        <select className="input" value={categoryFilter} onChange={(e) => setCategoryFilter(e.target.value)} aria-label="Category filter">
+          <option value="">All categories</option>
+          {state.categories.map((o) => <option key={o.id} value={o.id}>{o.name}</option>)}
+        </select>
+        <select className="input" value={supplierFilter} onChange={(e) => setSupplierFilter(e.target.value)} aria-label="Supplier filter">
+          <option value="">All suppliers</option>
+          {state.suppliers.map((o) => <option key={o.id} value={o.id}>{o.name}</option>)}
+        </select>
+        <label className="check inline">
+          <input type="checkbox" checked={onlyLow} onChange={(e) => setOnlyLow(e.target.checked)} /> Low only
+        </label>
+      </div>
+      <p className="muted">{rows.length} of {state.parts.length} parts. Tap a part for stock by location, label and edit.</p>
+
+      <div className="table-wrap">
+        <table className="table">
+          <thead>
+            <tr>
+              <th>Part</th><th>Description</th><th className="hide-sm">Category</th>
+              <th className="hide-sm">Supplier</th><th>Where</th><th>On hand</th>
+              {can("see_costs") && <th className="hide-sm">Cost</th>}
+            </tr>
+          </thead>
+          <tbody>
+            {rows.map((p) => {
+              const have = onHand(state, p.id);
+              const places = state.stock.filter((s) => s.partId === p.id && s.qty !== 0);
+              return (
+                <tr key={p.id} className="clickable" onClick={() => props.setDetailPartId(p.id)}>
+                  <td><strong>{p.partNumber}</strong>{p.barcode && <><br /><span className="muted small">{p.barcode}</span></>}</td>
+                  <td>{p.description}</td>
+                  <td className="hide-sm">{props.nameOf(state.categories, p.categoryId)}</td>
+                  <td className="hide-sm">{props.nameOf(state.suppliers, p.supplierId)}</td>
+                  <td>{places.length === 0 ? <span className="muted">—</span> : places.map((s) => (
+                    <span key={s.locationId} className="chip">{props.locCode(s.locationId)} · {qtyFmt(s.qty)}</span>
+                  ))}</td>
+                  <td className={have <= p.reorderPoint ? "low" : ""}>
+                    <strong>{qtyFmt(have)}</strong> {props.nameOf(state.units, p.unitId)}
+                  </td>
+                  {can("see_costs") && <td className="hide-sm">{money2(p.cost)}</td>}
+                </tr>
               );
             })}
-          </ul>
-          {can("edit_jobs") && <AddJob state={state} onAdd={async (number, customerId, note) => {
-            if (liveCtx) {
-              const sb = getSupabase();
-              if (!sb) return "Supabase is not configured.";
-              try {
-                await liveAddJob(sb, liveCtx.businessId, { number, customerId, note });
-                await refreshLive();
-                return null;
-              } catch (e) { return friendlyError(e); }
-            }
-            applyState({ ...state, jobs: [...state.jobs, { id: uid("j"), number, customerId, status: "open", note }] });
-            return null;
-          }} say={say} />}
-        </main>
+            {rows.length === 0 && <tr><td colSpan={7} className="muted">No parts match. Clear the filters or add the part.</td></tr>}
+          </tbody>
+        </table>
+      </div>
+    </>
+  );
+}
+
+/** Dropdown with a deliberate "+ Add new…" path that joins the managed list. */
+function DropdownWithAdd({ label, options, value, onChange }: {
+  label: string; options: ListOption[]; value: string;
+  onChange: (idOrNew: string, newName: string) => void;
+}) {
+  const [newName, setNewName] = useState("");
+  return (
+    <label>{label}
+      <select className="input" value={value} onChange={(e) => onChange(e.target.value, newName)}>
+        <option value="">— none —</option>
+        {options.map((o) => <option key={o.id} value={o.id}>{o.name}</option>)}
+        <option value="__new">+ Add new…</option>
+      </select>
+      {value === "__new" && (
+        <input className="input" placeholder={`New ${label.toLowerCase()} name`} value={newName}
+          onChange={(e) => { setNewName(e.target.value); onChange("__new", e.target.value); }} />
+      )}
+    </label>
+  );
+}
+
+function PartForm(props: Shared & {
+  initial?: Partial<Part> & { openingQty?: number; openingLocationId?: string };
+  editing?: Part;
+  onDone: () => void;
+}) {
+  const { state, say } = props;
+  const editing = props.editing;
+  const [form, setForm] = useState({
+    partNumber: editing?.partNumber ?? props.initial?.partNumber ?? "",
+    barcode: editing?.barcode ?? props.initial?.barcode ?? "",
+    description: editing?.description ?? props.initial?.description ?? "",
+    categoryId: editing?.categoryId ?? state.defaultCategoryId,
+    unitId: editing?.unitId ?? state.defaultUnitId,
+    supplierId: editing?.supplierId ?? state.suppliers[0]?.id ?? "",
+    cost: editing?.cost ?? 0,
+    reorderPoint: editing?.reorderPoint ?? 0,
+    leadTimeDays: editing?.leadTimeDays ?? 0,
+    openingQty: 0,
+    openingLocationId: state.locations[0]?.id ?? "",
+  });
+  const [newNames, setNewNames] = useState<Record<string, string>>({});
+  const [busy, setBusy] = useState(false);
+  const set = (patch: Partial<typeof form>) => setForm((f) => ({ ...f, ...patch }));
+
+  async function save() {
+    if (!form.partNumber.trim()) { say("Part number is required."); return; }
+    const s = props.stateRef.current;
+    if (s.parts.some((p) => p.id !== editing?.id && p.partNumber.toLowerCase() === form.partNumber.trim().toLowerCase())) {
+      say("That part number already exists."); return;
+    }
+    if (form.barcode.trim() && s.parts.some((p) => p.id !== editing?.id && p.barcode === form.barcode.trim())) {
+      say("That barcode already belongs to another part."); return;
+    }
+    setBusy(true);
+    try {
+      const [categoryId, unitId, supplierId] = await Promise.all([
+        props.resolveListOption("categories", form.categoryId, newNames.categories ?? ""),
+        props.resolveListOption("units", form.unitId, newNames.units ?? ""),
+        props.resolveListOption("suppliers", form.supplierId, newNames.suppliers ?? ""),
+      ]);
+      const fields = {
+        partNumber: form.partNumber.trim(), barcode: form.barcode.trim(),
+        description: form.description.trim(), categoryId, unitId, supplierId,
+        cost: Number(form.cost) || 0, reorderPoint: Number(form.reorderPoint) || 0,
+        leadTimeDays: Number(form.leadTimeDays) || 0,
+      };
+      if (editing) {
+        props.applyState({
+          ...props.stateRef.current,
+          parts: props.stateRef.current.parts.map((p) => p.id === editing.id ? { ...p, ...fields } : p),
+        });
+        say(`Part ${fields.partNumber} saved.`);
+      } else if (props.live && props.liveCtx) {
+        const sb = getSupabase();
+        if (!sb) throw new Error("Supabase is not configured.");
+        await liveAddPart(sb, props.liveCtx.businessId, {
+          ...fields, openingQty: Number(form.openingQty) || 0,
+          openingLocationId: form.openingLocationId,
+        });
+        say(`Part ${fields.partNumber} added${form.openingQty ? ` with ${form.openingQty} opening stock` : ""}.`);
+        await props.refreshLive();
+      } else {
+        const part: Part = { id: uid("p"), ...fields };
+        let next: AppState = { ...props.stateRef.current, parts: [...props.stateRef.current.parts, part] };
+        if (form.openingQty > 0 && form.openingLocationId) {
+          const r = applyMovement(next, {
+            type: "check_in", partId: part.id, qty: form.openingQty,
+            toLocationId: form.openingLocationId, userId: props.user.id, userName: props.user.name,
+            idempotencyKey: newIdempotencyKey(), note: "Opening stock",
+          });
+          if (r.ok) next = r.state; else { say(r.error); return; }
+        }
+        props.applyState(next);
+        say(`Part ${fields.partNumber} added${form.openingQty ? ` with ${form.openingQty} opening stock` : ""}.`);
+      }
+      props.onDone();
+    } catch (e) {
+      say(friendlyError(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <section className="panel">
+      <h2>{editing ? `Edit ${editing.partNumber}` : "Add a part"}</h2>
+      <div className="grid">
+        <label>Part number<input className="input" value={form.partNumber} onChange={(e) => set({ partNumber: e.target.value })} /></label>
+        <label>Barcode (supplier)
+          <span className="row tight">
+            <input className="input grow" value={form.barcode} onChange={(e) => set({ barcode: e.target.value })} />
+            <button type="button" className="btn scan" onClick={() => props.openScanner("Scan barcode", (code) => set({ barcode: code }))}>Scan</button>
+          </span>
+        </label>
+        <label>Description<input className="input" value={form.description} onChange={(e) => set({ description: e.target.value })} /></label>
+        <DropdownWithAdd label="Category" options={state.categories} value={form.categoryId}
+          onChange={(id, name) => { set({ categoryId: id }); setNewNames((n) => ({ ...n, categories: name })); }} />
+        <DropdownWithAdd label="Unit" options={state.units} value={form.unitId}
+          onChange={(id, name) => { set({ unitId: id }); setNewNames((n) => ({ ...n, units: name })); }} />
+        <DropdownWithAdd label="Supplier" options={state.suppliers} value={form.supplierId}
+          onChange={(id, name) => { set({ supplierId: id }); setNewNames((n) => ({ ...n, suppliers: name })); }} />
+        <label>Cost<input className="input" type="number" min="0" step="0.01" value={form.cost} onChange={(e) => set({ cost: Number(e.target.value) })} /></label>
+        <label>Reorder point<input className="input" type="number" min="0" value={form.reorderPoint} onChange={(e) => set({ reorderPoint: Number(e.target.value) })} /></label>
+        <label>Lead time (days)<input className="input" type="number" min="0" value={form.leadTimeDays} onChange={(e) => set({ leadTimeDays: Number(e.target.value) })} /></label>
+        {!editing && (
+          <>
+            <label>Opening stock<input className="input" type="number" min="0" value={form.openingQty} onChange={(e) => set({ openingQty: Number(e.target.value) })} /></label>
+            <label>Opening location
+              <select className="input" value={form.openingLocationId} onChange={(e) => set({ openingLocationId: e.target.value })}>
+                {state.locations.map((l) => <option key={l.id} value={l.id}>{l.code} — {l.name}</option>)}
+              </select>
+            </label>
+          </>
+        )}
+      </div>
+      <div className="row">
+        <button className="btn primary" disabled={busy} onClick={() => void save()}>
+          {busy ? "Saving…" : editing ? "Save part" : "Add part"}
+        </button>
+        <button className="btn ghost" onClick={props.onDone}>Cancel</button>
+      </div>
+    </section>
+  );
+}
+
+function LocationsAdmin(props: Shared) {
+  const { state, can, say } = props;
+  const [form, setForm] = useState({ code: "", name: "" });
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [openId, setOpenId] = useState<string | null>(null);
+
+  function saveLocation() {
+    const code = form.code.trim().toUpperCase();
+    if (!code) { say("Location code is required, e.g. BIN-D4."); return; }
+    if (state.locations.some((l) => l.id !== editingId && l.code.toLowerCase() === code.toLowerCase())) {
+      say("That location code already exists."); return;
+    }
+    if (editingId) {
+      props.applyState({
+        ...state,
+        locations: state.locations.map((l) => l.id === editingId ? { ...l, code, name: form.name.trim() } : l),
+      });
+      say(`Location ${code} saved.`);
+    } else {
+      props.applyState({ ...state, locations: [...state.locations, { id: uid("loc"), code, name: form.name.trim() }] });
+      say(`Location ${code} added — print bin labels from each part.`);
+    }
+    setForm({ code: "", name: "" });
+    setEditingId(null);
+  }
+
+  return (
+    <>
+      <div className="page-head"><h1>Locations</h1></div>
+      {can("edit_locations") && (
+        <section className="panel">
+          <h2>{editingId ? "Edit location" : "Add a location"}</h2>
+          <div className="grid">
+            <label>Code (printed on the bin)<input className="input" placeholder="BIN-D4" value={form.code}
+              onChange={(e) => setForm({ ...form, code: e.target.value })} /></label>
+            <label>Name<input className="input" placeholder="Top shelf, brake bay…" value={form.name}
+              onChange={(e) => setForm({ ...form, name: e.target.value })} /></label>
+          </div>
+          <div className="row">
+            <button className="btn primary" onClick={saveLocation}>{editingId ? "Save location" : "Add location"}</button>
+            {editingId && <button className="btn ghost" onClick={() => { setEditingId(null); setForm({ code: "", name: "" }); }}>Cancel</button>}
+          </div>
+        </section>
       )}
 
-      {screen === "reports" && can("see_reports") && (
-        <main>
-          <h2>Activity by person</h2>
+      <div className="cards locations">
+        {state.locations.map((loc) => {
+          const rows = state.stock.filter((s) => s.locationId === loc.id && s.qty !== 0);
+          const units = rows.reduce((a, s) => a + s.qty, 0);
+          const value = rows.reduce((a, s) => a + s.qty * (state.parts.find((p) => p.id === s.partId)?.cost ?? 0), 0);
+          const open = openId === loc.id;
+          return (
+            <section key={loc.id} className="card location-card">
+              <div className="row-between">
+                <div>
+                  <h3>{loc.code}</h3>
+                  <p>{loc.name || "—"}</p>
+                </div>
+                <div className="loc-totals">
+                  <strong>{qtyFmt(units)}</strong> units
+                  {can("see_costs") && <><br />{money(value)}</>}
+                </div>
+              </div>
+              <p className="muted">{rows.length} part{rows.length === 1 ? "" : "s"} stocked here</p>
+              <div className="row">
+                <button className="btn" onClick={() => setOpenId(open ? null : loc.id)}>
+                  {open ? "Hide stock" : "View stock"}
+                </button>
+                {can("receive") && <button className="btn" onClick={() => props.startMove("check_in")}>Check in</button>}
+                {can("edit_locations") && (
+                  <button className="btn ghost" onClick={() => { setEditingId(loc.id); setForm({ code: loc.code, name: loc.name }); window.scrollTo({ top: 0, behavior: "smooth" }); }}>
+                    Edit
+                  </button>
+                )}
+                {can("edit_locations") && (
+                  <button className="btn ghost danger" onClick={() => {
+                    if (rows.length > 0) { say(`${loc.code} still holds stock — transfer or count it out before deleting.`); return; }
+                    if (!window.confirm(`Delete location ${loc.code}? Movement history referencing it will block this in live mode.`)) return;
+                    props.applyState({ ...state, locations: state.locations.filter((l) => l.id !== loc.id) });
+                    say(`Location ${loc.code} deleted.`);
+                  }}>Delete</button>
+                )}
+              </div>
+              {open && (
+                rows.length === 0 ? <p className="muted">Empty.</p> : (
+                  <ul className="list">
+                    {rows.map((s) => {
+                      const part = state.parts.find((p) => p.id === s.partId);
+                      if (!part) return null;
+                      return (
+                        <li key={s.partId} className="row-between">
+                          <span>
+                            <button className="linklike" onClick={() => props.setDetailPartId(part.id)}>
+                              <strong>{part.partNumber}</strong>
+                            </button> {part.description}
+                          </span>
+                          <span className="row tight">
+                            <strong>{qtyFmt(s.qty)}</strong>
+                            {can("issue") && <button className="btn small" onClick={() => props.startMove("issue", part.id, loc.id)}>Issue</button>}
+                            {can("transfer") && <button className="btn small" onClick={() => props.startMove("transfer", part.id, loc.id)}>Transfer</button>}
+                          </span>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                )
+              )}
+            </section>
+          );
+        })}
+      </div>
+      {state.locations.length === 0 && <p className="muted">No locations yet — add your first bin above.</p>}
+    </>
+  );
+}
+
+function JobsAdmin(props: Shared) {
+  const { state, can, say } = props;
+  const [showDone, setShowDone] = useState(false);
+  const jobs = state.jobs.filter((j) => showDone || j.status === "open");
+  return (
+    <>
+      <div className="page-head">
+        <h1>Jobs</h1>
+        <label className="check inline">
+          <input type="checkbox" checked={showDone} onChange={(e) => setShowDone(e.target.checked)} /> Show done
+        </label>
+      </div>
+      {can("edit_jobs") && <AddJob {...props} />}
+      {jobs.length === 0 && <p className="muted">No {showDone ? "" : "open "}jobs.</p>}
+      {jobs.map((job) => <JobCard key={job.id} {...props} job={job} />)}
+      <p className="muted">Planned material drives the shortage warnings on the dashboard. Issued quantities come from movements, so the audit trail stays the source of truth.</p>
+    </>
+  );
+}
+
+function JobCard(props: Shared & { job: Job }) {
+  const { state, can, job } = props;
+  const [planPartId, setPlanPartId] = useState("");
+  const [planQty, setPlanQty] = useState(1);
+  const lines = state.jobLines.filter((l) => l.jobId === job.id);
+  const issuedFor = (partId: string) =>
+    state.movements.filter((m) => m.jobId === job.id && m.partId === partId && m.type === "issue").reduce((a, m) => a + m.qty, 0)
+    - state.movements.filter((m) => m.jobId === job.id && m.partId === partId && m.type === "return").reduce((a, m) => a + m.qty, 0);
+  const issuedMovements = state.movements.filter((m) => m.jobId === job.id && (m.type === "issue" || m.type === "return"));
+  const cost = issuedMovements.reduce((a, m) =>
+    a + (m.type === "issue" ? m.qty : -m.qty) * (state.parts.find((p) => p.id === m.partId)?.cost ?? 0), 0);
+
+  return (
+    <section className="panel">
+      <div className="row-between wrap">
+        <h2 className="no-margin">{job.number} <span className="muted">· {props.nameOf(state.customers, job.customerId)} · {job.note} · {job.status}</span></h2>
+        <div className="row tight">
+          {can("see_costs") && <span className="chip">Parts {money2(cost)}</span>}
+          {can("issue") && job.status === "open" && (
+            <button className="btn primary" onClick={() => props.startMove("issue", "", "", job.id)}>Issue part</button>
+          )}
+          {can("edit_jobs") && (
+            <button className="btn" onClick={() => {
+              props.applyState({
+                ...state,
+                jobs: state.jobs.map((j) => j.id === job.id ? { ...j, status: j.status === "open" ? "done" as const : "open" as const } : j),
+              });
+              props.say(`Job ${job.number} marked ${job.status === "open" ? "done" : "open"}.`);
+            }}>{job.status === "open" ? "Mark done" : "Reopen"}</button>
+          )}
+        </div>
+      </div>
+
+      <h3>Planned material</h3>
+      {lines.length === 0 ? <p className="muted">No planned lines yet.</p> : (
+        <div className="table-wrap">
           <table className="table">
+            <thead><tr><th>Part</th><th>Planned</th><th>Issued</th><th>Still needed</th><th>On hand</th><th></th></tr></thead>
+            <tbody>
+              {lines.map((line) => {
+                const part = state.parts.find((p) => p.id === line.partId);
+                const issued = issuedFor(line.partId);
+                const still = Math.max(0, line.qtyPlanned - issued);
+                const have = part ? onHand(state, part.id) : 0;
+                return (
+                  <tr key={line.id}>
+                    <td><strong>{part?.partNumber}</strong> <span className="muted">{part?.description}</span></td>
+                    <td>{qtyFmt(line.qtyPlanned)}</td>
+                    <td>{qtyFmt(issued)}</td>
+                    <td className={still > have ? "low" : ""}>{qtyFmt(still)}{still > have ? ` (short ${qtyFmt(still - have)})` : ""}</td>
+                    <td>{qtyFmt(have)}</td>
+                    <td className="row tight">
+                      {can("issue") && job.status === "open" && part && (
+                        <button className="btn small" onClick={() => props.startMove("issue", part.id, "", job.id)}>Issue</button>
+                      )}
+                      {can("edit_jobs") && (
+                        <button className="btn small ghost danger" onClick={() =>
+                          props.applyState({ ...state, jobLines: state.jobLines.filter((l) => l.id !== line.id) })
+                        }>Remove</button>
+                      )}
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      )}
+      {can("edit_jobs") && job.status === "open" && (
+        <div className="toolbar">
+          <PartPicker state={state} value={planPartId} onChange={setPlanPartId} placeholder="Plan a part…" />
+          <input className="input qty" type="number" min="0" value={planQty} aria-label="Planned quantity"
+            onChange={(e) => setPlanQty(Number(e.target.value))} />
+          <button className="btn" onClick={() => {
+            if (!planPartId) { props.say("Pick a part to plan."); return; }
+            if (!(planQty > 0)) { props.say("Planned quantity must be greater than zero."); return; }
+            const existing = lines.find((l) => l.partId === planPartId);
+            props.applyState({
+              ...state,
+              jobLines: existing
+                ? state.jobLines.map((l) => l.id === existing.id ? { ...l, qtyPlanned: planQty } : l)
+                : [...state.jobLines, { id: uid("jl"), jobId: job.id, partId: planPartId, qtyPlanned: planQty }],
+            });
+            setPlanPartId(""); setPlanQty(1);
+            props.say(existing ? "Planned quantity updated." : "Planned line added.");
+          }}>Add planned</button>
+        </div>
+      )}
+
+      {issuedMovements.length > 0 && (
+        <>
+          <h3>Issued / returned</h3>
+          <ul className="list">
+            {issuedMovements.map((m) => (
+              <li key={m.id}>
+                {m.type === "issue" ? "Issued" : "Returned"} {qtyFmt(m.qty)} ×{" "}
+                {state.parts.find((p) => p.id === m.partId)?.partNumber}
+                {m.fromLocationId && <> from {props.locCode(m.fromLocationId)}</>}
+                {m.toLocationId && <> to {props.locCode(m.toLocationId)}</>}
+                {" "}· {m.userName} · {new Date(m.createdAt).toLocaleString()}
+              </li>
+            ))}
+          </ul>
+        </>
+      )}
+    </section>
+  );
+}
+
+function AddJob(props: Shared) {
+  const { state, say } = props;
+  const [number, setNumber] = useState("");
+  const [customerId, setCustomerId] = useState(state.customers[0]?.id ?? "");
+  const [newCustomer, setNewCustomer] = useState("");
+  const [note, setNote] = useState("");
+  const [busy, setBusy] = useState(false);
+  return (
+    <section className="panel">
+      <h2>Add a job</h2>
+      <div className="grid">
+        <label>Job / RO number<input className="input" value={number} onChange={(e) => setNumber(e.target.value)} placeholder="RO-1044" /></label>
+        <DropdownWithAdd label="Customer" options={state.customers} value={customerId}
+          onChange={(id, name) => { setCustomerId(id); setNewCustomer(name); }} />
+        <label>Note<input className="input" value={note} onChange={(e) => setNote(e.target.value)} placeholder="Unit / complaint" /></label>
+      </div>
+      <button className="btn primary" disabled={busy} onClick={() => {
+        if (!number.trim()) { say("Job number is required."); return; }
+        if (state.jobs.some((j) => j.number.toLowerCase() === number.trim().toLowerCase())) {
+          say("That job number already exists."); return;
+        }
+        setBusy(true);
+        void (async () => {
+          try {
+            const custId = await props.resolveListOption("customers", customerId, newCustomer);
+            if (props.live && props.liveCtx) {
+              const sb = getSupabase();
+              if (!sb) throw new Error("Supabase is not configured.");
+              await liveAddJob(sb, props.liveCtx.businessId, { number: number.trim(), customerId: custId, note: note.trim() });
+              await props.refreshLive();
+            } else {
+              props.applyState({
+                ...props.stateRef.current,
+                jobs: [{ id: uid("j"), number: number.trim(), customerId: custId, status: "open", note: note.trim() },
+                  ...props.stateRef.current.jobs],
+              });
+            }
+            setNumber(""); setNote("");
+            say(`Job ${number.trim()} added.`);
+          } catch (e) {
+            say(friendlyError(e));
+          } finally { setBusy(false); }
+        })();
+      }}>{busy ? "Adding…" : "Add job"}</button>
+    </section>
+  );
+}
+
+function Reports(props: Shared) {
+  const { state, can, lowStock, highRunners } = props;
+  const [tab, setTab] = useState("reorder");
+  const [personFilter, setPersonFilter] = useState("");
+  const tabs = [
+    ["reorder", "Reorder"], ["runners", "High-runners"], ["value", "Value"],
+    ["jobs", "Job cost"], ["dead", "Dead stock"], ["people", "Activity by person"],
+    ["history", "Movement history"],
+  ] as const;
+
+  const valueBy = (keyOf: (p: Part) => string, labelOf: (id: string) => string) => {
+    const map = new Map<string, { qty: number; value: number }>();
+    for (const s of state.stock) {
+      const part = state.parts.find((p) => p.id === s.partId);
+      if (!part) continue;
+      const k = keyOf(part);
+      const row = map.get(k) ?? { qty: 0, value: 0 };
+      row.qty += s.qty;
+      row.value += s.qty * (Number(part.cost) || 0);
+      map.set(k, row);
+    }
+    return [...map.entries()].map(([id, v]) => ({ label: labelOf(id), ...v }))
+      .sort((a, b) => b.value - a.value);
+  };
+  const deadStock = useMemo(() => {
+    const since = Date.now() - 90 * 24 * 3600 * 1000;
+    const moved = new Set(state.movements
+      .filter((m) => new Date(m.createdAt).getTime() >= since).map((m) => m.partId));
+    return state.parts.filter((p) => onHand(state, p.id) > 0 && !moved.has(p.id));
+  }, [state]);
+
+  return (
+    <>
+      <div className="page-head">
+        <h1>Reports</h1>
+        <div className="row">
+          <button className="btn" onClick={() => downloadCsv(state)}>Movements CSV</button>
+          <button className="btn" onClick={() => downloadReorderCsv(state, props)}>Reorder CSV</button>
+        </div>
+      </div>
+      <div className="tabs" role="tablist">
+        {tabs.map(([id, label]) => (
+          <button key={id} className={tab === id ? "btn primary" : "btn"} onClick={() => setTab(id)}>{label}</button>
+        ))}
+      </div>
+
+      {tab === "reorder" && (
+        <section className="panel">
+          <h2>Reorder list ({lowStock.length})</h2>
+          {lowStock.length === 0 ? <p className="muted">Nothing to reorder.</p> : (
+            <div className="table-wrap"><table className="table">
+              <thead><tr><th>Part</th><th>On hand</th><th>Reorder at</th><th>Supplier</th><th>Lead time</th></tr></thead>
+              <tbody>{lowStock.map((p) => (
+                <tr key={p.id} className="clickable" onClick={() => props.setDetailPartId(p.id)}>
+                  <td><strong>{p.partNumber}</strong> {p.description}</td>
+                  <td className="low">{qtyFmt(onHand(state, p.id))}</td>
+                  <td>{qtyFmt(p.reorderPoint)}</td>
+                  <td>{props.nameOf(state.suppliers, p.supplierId)}</td>
+                  <td>{p.leadTimeDays ? `${p.leadTimeDays} days` : "—"}</td>
+                </tr>
+              ))}</tbody>
+            </table></div>
+          )}
+        </section>
+      )}
+
+      {tab === "runners" && (
+        <section className="panel">
+          <h2>High-running components (issued, last 90 days)</h2>
+          {highRunners.length === 0 ? <p className="muted">No issues in the last 90 days.</p> : (
+            <ul className="list">{highRunners.map(({ part, qty }) => (
+              <li key={part.id}>
+                <button className="linklike" onClick={() => props.setDetailPartId(part.id)}><strong>{part.partNumber}</strong></button>
+                {" "}{part.description} — {qtyFmt(qty)} issued, {qtyFmt(onHand(state, part.id))} on hand
+                {can("see_costs") && <>, {money(qty * (Number(part.cost) || 0))} issued value</>}
+              </li>
+            ))}</ul>
+          )}
+        </section>
+      )}
+
+      {tab === "value" && (
+        <div className="two-col">
+          <section className="panel">
+            <h2>Value by category</h2>
+            <ul className="list">
+              {valueBy((p) => p.categoryId, (id) => props.nameOf(state.categories, id)).map((r) => (
+                <li key={r.label} className="row-between"><span>{r.label}</span><span>{qtyFmt(r.qty)} units · <strong>{money(r.value)}</strong></span></li>
+              ))}
+            </ul>
+          </section>
+          <section className="panel">
+            <h2>Value by location</h2>
+            <ul className="list">
+              {state.locations.map((loc) => {
+                const rows = state.stock.filter((s) => s.locationId === loc.id);
+                const value = rows.reduce((a, s) => a + s.qty * (state.parts.find((p) => p.id === s.partId)?.cost ?? 0), 0);
+                const units = rows.reduce((a, s) => a + s.qty, 0);
+                return (
+                  <li key={loc.id} className="row-between">
+                    <span><strong>{loc.code}</strong> {loc.name}</span>
+                    <span>{qtyFmt(units)} units · <strong>{money(value)}</strong></span>
+                  </li>
+                );
+              })}
+            </ul>
+          </section>
+        </div>
+      )}
+
+      {tab === "jobs" && (
+        <section className="panel">
+          <h2>Job material cost</h2>
+          <div className="table-wrap"><table className="table">
+            <thead><tr><th>Job</th><th>Customer</th><th>Status</th><th>Parts issued</th><th>Cost</th></tr></thead>
+            <tbody>
+              {state.jobs.map((job) => {
+                const ms = state.movements.filter((m) => m.jobId === job.id && (m.type === "issue" || m.type === "return"));
+                const qty = ms.reduce((a, m) => a + (m.type === "issue" ? m.qty : -m.qty), 0);
+                const cost = ms.reduce((a, m) => a + (m.type === "issue" ? m.qty : -m.qty) * (state.parts.find((p) => p.id === m.partId)?.cost ?? 0), 0);
+                return (
+                  <tr key={job.id}>
+                    <td><strong>{job.number}</strong> {job.note}</td>
+                    <td>{props.nameOf(state.customers, job.customerId)}</td>
+                    <td>{job.status}</td><td>{qtyFmt(qty)}</td><td>{money2(cost)}</td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table></div>
+        </section>
+      )}
+
+      {tab === "dead" && (
+        <section className="panel">
+          <h2>Dead stock (on hand, no movement in 90 days)</h2>
+          {deadStock.length === 0 ? <p className="muted">No dead stock by that measure.</p> : (
+            <ul className="list">{deadStock.map((p) => (
+              <li key={p.id}>
+                <button className="linklike" onClick={() => props.setDetailPartId(p.id)}><strong>{p.partNumber}</strong></button>
+                {" "}{p.description} — {qtyFmt(onHand(state, p.id))} on hand
+                {can("see_costs") && <>, {money(onHand(state, p.id) * (Number(p.cost) || 0))} tied up</>}
+              </li>
+            ))}</ul>
+          )}
+        </section>
+      )}
+
+      {tab === "people" && (
+        <section className="panel">
+          <h2>Activity by person</h2>
+          <div className="table-wrap"><table className="table">
             <thead><tr><th>Person</th><th>Movements</th><th>Issued qty</th><th>Issued value</th><th>Jobs touched</th><th>Last active</th></tr></thead>
             <tbody>
               {state.members.map((m) => {
                 const mine = state.movements.filter((x) => x.userId === m.id);
                 const issued = mine.filter((x) => x.type === "issue");
                 return (
-                  <tr key={m.id}>
+                  <tr key={m.id} className="clickable" onClick={() => { setPersonFilter(m.id); setTab("history"); }}>
                     <td>{m.name} ({m.role})</td><td>{mine.length}</td>
-                    <td>{issued.reduce((a, x) => a + x.qty, 0)}</td>
-                    <td>${issued.reduce((a, x) => a + x.qty * (state.parts.find((p) => p.id === x.partId)?.cost ?? 0), 0).toFixed(2)}</td>
+                    <td>{qtyFmt(issued.reduce((a, x) => a + x.qty, 0))}</td>
+                    <td>{money2(issued.reduce((a, x) => a + x.qty * (state.parts.find((p) => p.id === x.partId)?.cost ?? 0), 0))}</td>
                     <td>{new Set(mine.map((x) => x.jobId).filter(Boolean)).size}</td>
                     <td>{mine[0] ? new Date(mine[0].createdAt).toLocaleString() : "—"}</td>
                   </tr>
                 );
               })}
             </tbody>
+          </table></div>
+          <p className="muted">Tap a person to filter movement history.</p>
+        </section>
+      )}
+
+      {tab === "history" && (
+        <section className="panel">
+          <h2>Movement history</h2>
+          <div className="toolbar">
+            <select className="input" value={personFilter} onChange={(e) => setPersonFilter(e.target.value)} aria-label="Person filter">
+              <option value="">Everyone</option>
+              {state.members.map((m) => <option key={m.id} value={m.id}>{m.name}</option>)}
+            </select>
+            <button className="btn" onClick={() => downloadCsv(state)}>Download CSV</button>
+          </div>
+          <MovementList
+            state={personFilter ? { ...state, movements: state.movements.filter((m) => m.userId === personFilter) } : state}
+            locCode={props.locCode} limit={100}
+          />
+        </section>
+      )}
+    </>
+  );
+}
+
+function Settings(props: Shared) {
+  const { state, say, can } = props;
+  // Draft for business/defaults/permissions with a sticky save bar, so a
+  // half-finished edit never writes through keystroke by keystroke.
+  const [draft, setDraft] = useState(() => ({
+    businessName: state.businessName,
+    defaultCategoryId: state.defaultCategoryId,
+    defaultUnitId: state.defaultUnitId,
+    allowNegative: state.allowNegative,
+    permissions: JSON.parse(JSON.stringify(state.permissions)) as AppState["permissions"],
+  }));
+  const dirty =
+    draft.businessName !== state.businessName ||
+    draft.defaultCategoryId !== state.defaultCategoryId ||
+    draft.defaultUnitId !== state.defaultUnitId ||
+    draft.allowNegative !== state.allowNegative ||
+    JSON.stringify(draft.permissions) !== JSON.stringify(state.permissions);
+  // Realtime refreshes shouldn't clobber an in-progress draft.
+  const dirtyRef = useRef(dirty);
+  dirtyRef.current = dirty;
+  useEffect(() => {
+    if (!dirtyRef.current) {
+      setDraft({
+        businessName: state.businessName,
+        defaultCategoryId: state.defaultCategoryId,
+        defaultUnitId: state.defaultUnitId,
+        allowNegative: state.allowNegative,
+        permissions: JSON.parse(JSON.stringify(state.permissions)) as AppState["permissions"],
+      });
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [state.businessName, state.defaultCategoryId, state.defaultUnitId, state.allowNegative]);
+
+  const sections = [
+    ["business", "Business"], ["people", "People"], ["permissions", "Permissions"],
+    ["lists", "Dropdown lists"], ["data", "Data & hosting"],
+  ] as const;
+
+  return (
+    <>
+      <h1>Settings</h1>
+      <div className="tabs">
+        {sections.map(([id, label]) => (
+          <a key={id} className="btn" href={`#settings-${id}`}>{label}</a>
+        ))}
+      </div>
+
+      <section className="panel" id="settings-business">
+        <h2>Business</h2>
+        <div className="grid">
+          <label>Business name<input className="input" value={draft.businessName}
+            onChange={(e) => setDraft({ ...draft, businessName: e.target.value })} /></label>
+          <label>Default category for new parts
+            <select className="input" value={draft.defaultCategoryId}
+              onChange={(e) => setDraft({ ...draft, defaultCategoryId: e.target.value })}>
+              {state.categories.map((o) => <option key={o.id} value={o.id}>{o.name}</option>)}
+            </select></label>
+          <label>Default unit for new parts
+            <select className="input" value={draft.defaultUnitId}
+              onChange={(e) => setDraft({ ...draft, defaultUnitId: e.target.value })}>
+              {state.units.map((o) => <option key={o.id} value={o.id}>{o.name}</option>)}
+            </select></label>
+          <label className="check">
+            <input type="checkbox" checked={draft.allowNegative}
+              onChange={(e) => setDraft({ ...draft, allowNegative: e.target.checked })} />
+            Allow issuing below zero (flagged in reports)
+          </label>
+        </div>
+        <p className="muted">
+          {props.live
+            ? "Live mode: saved changes write through to Supabase and are enforced by Row-Level Security."
+            : "Demo mode: settings live in this browser. Live mode enforces them in the database."}
+        </p>
+      </section>
+
+      {can("manage_people") && (
+        <section className="panel" id="settings-people">
+          <h2>People &amp; roles</h2>
+          <ul className="list">
+            {state.members.map((m) => {
+              const owners = state.members.filter((x) => x.role === "owner" && x.active);
+              const lastOwner = m.role === "owner" && m.active && owners.length <= 1;
+              return (
+                <li key={m.id} className="row-between wrap">
+                  <span>
+                    <strong>{m.name}</strong>
+                    {!props.live && <span className="muted"> · PIN {m.pin}</span>}
+                    {!m.active && <span className="chip">inactive</span>}
+                  </span>
+                  <span className="row tight">
+                    <select className="input slim" value={m.role} disabled={lastOwner} aria-label={`Role for ${m.name}`}
+                      onChange={(e) => {
+                        const role = e.target.value as Role;
+                        props.applyState({ ...state, members: state.members.map((x) => x.id === m.id ? { ...x, role } : x) });
+                        say(`${m.name} is now ${role}.`);
+                      }}>
+                      {(["owner", "admin", "parts", "tech"] as Role[]).map((r) => <option key={r} value={r}>{r}</option>)}
+                    </select>
+                    <button className="btn small" disabled={lastOwner || m.id === props.user.id} title={m.id === props.user.id ? "You cannot deactivate yourself" : undefined} onClick={() => {
+                      props.applyState({ ...state, members: state.members.map((x) => x.id === m.id ? { ...x, active: !x.active } : x) });
+                      say(`${m.name} ${m.active ? "deactivated" : "reactivated"}.`);
+                    }}>{m.active ? "Deactivate" : "Reactivate"}</button>
+                  </span>
+                </li>
+              );
+            })}
+          </ul>
+          <p className="muted">{props.live
+            ? "Invite by email via Supabase Auth (Dashboard → Authentication → Users → Invite user), then add the membership row — README step 3. No PIN fast-switch in live mode yet; everyone signs in with their own email. The last active owner cannot be demoted or deactivated."
+            : "Demo PINs are shown for click-through. Live mode uses email login per person, no PIN fast-switch yet."}</p>
+        </section>
+      )}
+
+      <section className="panel" id="settings-permissions">
+        <div className="row-between wrap">
+          <h2 className="no-margin">Permission matrix</h2>
+          <button className="btn" onClick={() => {
+            setDraft({ ...draft, permissions: JSON.parse(JSON.stringify(DEFAULT_PERMISSIONS)) as AppState["permissions"] });
+            say("Permissions reset to defaults — save to apply.");
+          }}>Reset to defaults</button>
+        </div>
+        <div className="table-wrap">
+          <table className="table">
+            <thead><tr><th>Permission</th>{(["admin", "parts", "tech"] as Role[]).map((r) => <th key={r}>{r}</th>)}</tr></thead>
+            <tbody>
+              {ALL_PERMISSIONS.map((p) => (
+                <tr key={p}><td>{p.replace(/_/g, " ")}</td>
+                  {(["admin", "parts", "tech"] as Role[]).map((r) => (
+                    <td key={r}>
+                      <input type="checkbox" aria-label={`${r} ${p}`}
+                        checked={(draft.permissions[r] ?? []).includes(p)}
+                        onChange={(e) => {
+                          const perms = e.target.checked
+                            ? [...(draft.permissions[r] ?? []), p]
+                            : (draft.permissions[r] ?? []).filter((x) => x !== p);
+                          setDraft({ ...draft, permissions: { ...draft.permissions, [r]: perms } });
+                        }} />
+                    </td>
+                  ))}
+                </tr>
+              ))}
+            </tbody>
           </table>
-          <h2>Reorder list</h2>
-          <ul className="list">{lowStock.map((p) => <li key={p.id}><strong>{p.partNumber}</strong> — {onHand(state, p.id)} on hand, reorder at {p.reorderPoint}, supplier {nameOf(state.suppliers, p.supplierId)}</li>)}</ul>
-          <button className="btn" onClick={() => downloadCsv(state)}>Download movements CSV</button>
-        </main>
-      )}
+        </div>
+        <p className="muted">
+          Owner always has full access. Techs default to issue/return only — tick
+          <strong> transfer</strong> for tech if they should move parts between
+          locations from the phone. {props.live
+            ? "Enforced by Row-Level Security in the database, not just the UI."
+            : "Live mode enforces this in the database, not just the UI."}
+        </p>
+      </section>
 
-      {screen === "settings" && can("manage_settings") && (
-        <Settings state={state} setState={applyState} say={say} can={can} live={isSupabaseConfigured} />
-      )}
+      <section id="settings-lists">
+        <h2>Dropdown lists</h2>
+        <p className="muted">Managed lists keep reporting clean — no “ea” vs “each” splits. Rename updates everything using it; merge folds duplicates together; delete asks for a replacement when still in use.</p>
+        {(["categories", "units", "suppliers", "customers"] as ListKey[]).map((key) => (
+          <ListManager key={key} {...props} listKey={key} />
+        ))}
+      </section>
 
-      {scanning && <Scanner title={scanning.title} onCode={scanning.onCode} onClose={() => setScanning(null)} />}
+      <section className="panel" id="settings-data">
+        <h2>Data &amp; hosting</h2>
+        <p className="muted">{props.live
+          ? "Connected to Supabase: shared live data, RLS-enforced, stock changes only via the movement transaction. Backups: Supabase Dashboard → Database → Backups (Pro plan for daily backups)."
+          : "Demo mode: data lives in this browser only. Add Supabase env vars in Vercel (see README) for shared multi-user data."}</p>
+        <div className="row">
+          <button className="btn" onClick={() => downloadCsv(state)}>Export movements CSV</button>
+          <button className="btn" onClick={() => downloadPartsCsv(state, props)}>Export parts CSV</button>
+          {!props.live && (
+            <button className="btn ghost danger" onClick={() => {
+              if (!window.confirm("Reset demo data to the sample shop?")) return;
+              localStorage.removeItem(LS_KEY);
+              props.applyState(seedState());
+              say("Demo data reset.");
+            }}>Reset demo data</button>
+          )}
+        </div>
+        <details>
+          <summary>Integrations, API &amp; support</summary>
+          <p className="muted">
+            Excel/CSV export works today. QuickBooks, Outlook, CRM/ERP and
+            Copilot/AI connections are implementation-layer setup (see the
+            storefront plan) — the integration layer talks to this tool&apos;s
+            API with scoped keys (api_keys table, owner/admin only). Support is
+            tied to the business account; export anytime, no lock-in.
+          </p>
+        </details>
+        <details>
+          <summary>Security &amp; about this prototype</summary>
+          <p className="muted">
+            Live mode: email login per person, Row-Level Security per business
+            and role, immutable movement audit trail, stock writable only
+            through the transactional RPC. Demo mode simulates sign-in on-device
+            with visible PINs — never use demo mode for real shop data.
+          </p>
+        </details>
+      </section>
+
+      {dirty && (
+        <div className="save-bar" role="region" aria-label="Unsaved settings">
+          <span>Unsaved settings changes</span>
+          <div className="row tight">
+            <button className="btn ghost" onClick={() => setDraft({
+              businessName: state.businessName,
+              defaultCategoryId: state.defaultCategoryId,
+              defaultUnitId: state.defaultUnitId,
+              allowNegative: state.allowNegative,
+              permissions: JSON.parse(JSON.stringify(state.permissions)) as AppState["permissions"],
+            })}>Discard</button>
+            <button className="btn primary" onClick={() => {
+              if (!draft.businessName.trim()) { say("Business name cannot be empty."); return; }
+              props.applyState({
+                ...state,
+                businessName: draft.businessName.trim(),
+                defaultCategoryId: draft.defaultCategoryId,
+                defaultUnitId: draft.defaultUnitId,
+                allowNegative: draft.allowNegative,
+                permissions: { ...draft.permissions, owner: [...ALL_PERMISSIONS] },
+              });
+              say("Settings saved.");
+            }}>Save settings</button>
+          </div>
+        </div>
+      )}
+    </>
+  );
+}
+
+function ListManager(props: Shared & { listKey: ListKey }) {
+  const { state, listKey, say } = props;
+  const label = { categories: "Part categories", units: "Units", suppliers: "Suppliers", customers: "Customers" }[listKey];
+  const [newName, setNewName] = useState("");
+  const [rename, setRename] = useState<Record<string, string>>({});
+  const [mergeTarget, setMergeTarget] = useState<Record<string, string>>({});
+
+  const usage = (id: string): number => {
+    if (listKey === "categories") return state.parts.filter((p) => p.categoryId === id).length;
+    if (listKey === "units") return state.parts.filter((p) => p.unitId === id).length;
+    if (listKey === "suppliers") return state.parts.filter((p) => p.supplierId === id).length;
+    return state.jobs.filter((j) => j.customerId === id).length;
+  };
+  /** Repoint everything using fromId to toId, then drop fromId. */
+  const mergeInto = (fromId: string, toId: string, verb: string) => {
+    const from = state[listKey].find((o) => o.id === fromId);
+    const to = state[listKey].find((o) => o.id === toId);
+    if (!from || !to) return;
+    const next: AppState = {
+      ...state,
+      parts: state.parts.map((p) => ({
+        ...p,
+        categoryId: listKey === "categories" && p.categoryId === fromId ? toId : p.categoryId,
+        unitId: listKey === "units" && p.unitId === fromId ? toId : p.unitId,
+        supplierId: listKey === "suppliers" && p.supplierId === fromId ? toId : p.supplierId,
+      })),
+      jobs: state.jobs.map((j) => listKey === "customers" && j.customerId === fromId ? { ...j, customerId: toId } : j),
+      defaultCategoryId: listKey === "categories" && state.defaultCategoryId === fromId ? toId : state.defaultCategoryId,
+      defaultUnitId: listKey === "units" && state.defaultUnitId === fromId ? toId : state.defaultUnitId,
+      [listKey]: state[listKey].filter((o) => o.id !== fromId),
+    };
+    props.applyState(next);
+    say(`${verb}: “${from.name}” → “${to.name}”.`);
+  };
+
+  return (
+    <section className="panel">
+      <h3>{label}</h3>
+      <ul className="list">
+        {state[listKey].map((o) => {
+          const used = usage(o.id);
+          const target = mergeTarget[o.id] ?? "";
+          return (
+            <li key={o.id}>
+              <div className="row-between wrap">
+                <span><strong>{o.name}</strong> <span className="muted">· used by {used}</span></span>
+                <span className="row tight">
+                  <input className="input slim" placeholder="Rename to" aria-label={`Rename ${o.name}`}
+                    value={rename[o.id] ?? ""} onChange={(e) => setRename({ ...rename, [o.id]: e.target.value })} />
+                  <button className="btn small" onClick={() => {
+                    const name = (rename[o.id] ?? "").trim();
+                    if (!name) { say("Type the new name first."); return; }
+                    const clash = state[listKey].find((x) => x.id !== o.id && x.name.toLowerCase() === name.toLowerCase());
+                    if (clash) { mergeInto(o.id, clash.id, "Merged (rename onto existing)"); return; }
+                    props.applyState({
+                      ...state,
+                      [listKey]: state[listKey].map((x) => x.id === o.id ? { ...x, name } : x),
+                    });
+                    setRename({ ...rename, [o.id]: "" });
+                    say(`Renamed to “${name}”.`);
+                  }}>Rename</button>
+                </span>
+              </div>
+              <div className="row tight">
+                <select className="input slim" value={target} aria-label={`Merge ${o.name} into`}
+                  onChange={(e) => setMergeTarget({ ...mergeTarget, [o.id]: e.target.value })}>
+                  <option value="">{used > 0 ? "Merge / replace with…" : "Merge into…"}</option>
+                  {state[listKey].filter((x) => x.id !== o.id).map((x) => (
+                    <option key={x.id} value={x.id}>{x.name}</option>
+                  ))}
+                </select>
+                <button className="btn small" disabled={!target} onClick={() => mergeInto(o.id, target, "Merged")}>Merge</button>
+                <button className="btn small ghost danger" onClick={() => {
+                  if (used > 0 && !target) {
+                    say(`“${o.name}” is used by ${used} — pick a replacement above, then Delete.`);
+                    return;
+                  }
+                  if (used > 0 && target) { mergeInto(o.id, target, "Deleted with replacement"); return; }
+                  if (!window.confirm(`Delete “${o.name}” from ${label.toLowerCase()}?`)) return;
+                  props.applyState({ ...state, [listKey]: state[listKey].filter((x) => x.id !== o.id) });
+                  say(`Deleted “${o.name}”.`);
+                }}>Delete</button>
+              </div>
+            </li>
+          );
+        })}
+      </ul>
+      <div className="row">
+        <input className="input" placeholder={`New ${label.toLowerCase().replace(/s$/, "")}`}
+          value={newName} onChange={(e) => setNewName(e.target.value)}
+          onKeyDown={(e) => { if (e.key === "Enter") add(); }} />
+        <button className="btn" onClick={add}>Add</button>
+      </div>
+    </section>
+  );
+  function add() {
+    const name = newName.trim();
+    if (!name) return;
+    if (state[listKey].some((o) => o.name.toLowerCase() === name.toLowerCase())) {
+      say("Already in the list."); return;
+    }
+    props.applyState({ ...state, [listKey]: [...state[listKey], { id: uid(listKey.slice(0, 3)), name }] });
+    setNewName("");
+    say(`Added “${name}”.`);
+  }
+}
+
+// ============================================================ Tech view
+function TechShell(props: Shared & { screen: Screen; setScreen: (s: Screen) => void; move: MoveProps }) {
+  const { screen, setScreen, can } = props;
+  const active: Screen = screen === "move" || screen === "jobs" ? screen : "find";
+  return (
+    <div className="tech-layout">
+      <main className="content tech-content">
+        {active === "find" && <TechFind {...props} />}
+        {active === "move" && (
+          <>
+            <h1>Move a part</h1>
+            <MoveForm {...props} move={props.move} tech />
+          </>
+        )}
+        {active === "jobs" && <TechJobs {...props} />}
+      </main>
+      <nav className="bottom-nav" aria-label="Tech">
+        <button className={active === "find" ? "bottom-link active" : "bottom-link"} onClick={() => setScreen("find")}>
+          <span aria-hidden>⌕</span>Find
+        </button>
+        <button className={active === "move" ? "bottom-link active" : "bottom-link"} onClick={() => setScreen("move")}>
+          <span aria-hidden>⇄</span>Move
+        </button>
+        <button className="bottom-scan" onClick={() => props.openScanner("Scan a part")} aria-label="Scan a part">
+          Scan
+        </button>
+        <button className={active === "jobs" ? "bottom-link active" : "bottom-link"} onClick={() => setScreen("jobs")}>
+          <span aria-hidden>▤</span>Jobs
+        </button>
+        <button className="bottom-link" onClick={() => props.startMove(can("receive") ? "check_in" : "return")}>
+          <span aria-hidden>↓</span>{can("receive") ? "Check in" : "Return"}
+        </button>
+      </nav>
     </div>
   );
 }
 
+function TechFind(props: Shared) {
+  const { state, can } = props;
+  const [search, setSearch] = useState("");
+  const q = search.trim().toLowerCase();
+  const results = (q
+    ? state.parts.filter((p) => `${p.partNumber} ${p.barcode} ${p.description}`.toLowerCase().includes(q))
+    : [...state.parts].sort((a, b) => a.partNumber.localeCompare(b.partNumber))
+  ).slice(0, 30);
+  return (
+    <>
+      <h1>Find a part</h1>
+      <button className="btn scan huge" onClick={() => props.openScanner("Scan a part")}>
+        Scan barcode
+      </button>
+      <input className="input huge-input" placeholder="Search part number or description"
+        value={search} onChange={(e) => setSearch(e.target.value)} autoComplete="off" />
+      {!q && <p className="muted">Or tap a part below. Locations show where it actually is.</p>}
+      <div className="tech-cards">
+        {results.map((p) => {
+          const places = state.stock.filter((s) => s.partId === p.id && s.qty !== 0);
+          const have = onHand(state, p.id);
+          return (
+            <article key={p.id} className="tech-card">
+              <button className="tech-card-main" onClick={() => props.setDetailPartId(p.id)}>
+                <strong>{p.partNumber}</strong>
+                <span>{p.description}</span>
+                <span className={have <= p.reorderPoint ? "low" : "muted"}>
+                  {qtyFmt(have)} {props.nameOf(state.units, p.unitId)} on hand
+                  {have <= p.reorderPoint ? " · low" : ""}
+                </span>
+                <span className="chip-row">
+                  {places.length === 0
+                    ? <span className="chip empty">No stock location</span>
+                    : places.map((s) => (
+                      <span key={s.locationId} className="chip big-chip">
+                        {props.locCode(s.locationId)} · {qtyFmt(s.qty)}
+                      </span>
+                    ))}
+                </span>
+              </button>
+              <div className="tech-actions">
+                {can("issue") && (
+                  <button className="btn primary" onClick={() => props.startMove("issue", p.id, places[0]?.locationId ?? "")}>
+                    Issue
+                  </button>
+                )}
+                {can("transfer") && (
+                  <button className="btn" onClick={() => props.startMove("transfer", p.id, places[0]?.locationId ?? "")}>
+                    Transfer
+                  </button>
+                )}
+                {can("issue") && (
+                  <button className="btn" onClick={() => props.startMove("return", p.id)}>
+                    Return
+                  </button>
+                )}
+              </div>
+            </article>
+          );
+        })}
+        {results.length === 0 && (
+          <p className="notice">No part matches “{search}”. Scan the barcode, or ask Parts/Admin to add it.</p>
+        )}
+      </div>
+    </>
+  );
+}
+
+function TechJobs(props: Shared) {
+  const { state, can } = props;
+  const open = state.jobs.filter((j) => j.status === "open");
+  return (
+    <>
+      <h1>Open jobs</h1>
+      {open.length === 0 && <p className="muted">No open jobs. Ask Admin/Parts to create one.</p>}
+      <div className="tech-cards">
+        {open.map((job) => {
+          const lines = state.jobLines.filter((l) => l.jobId === job.id);
+          const issued = state.movements.filter((m) => m.jobId === job.id && m.type === "issue");
+          return (
+            <article key={job.id} className="tech-card">
+              <div className="tech-card-main static">
+                <strong>{job.number}</strong>
+                <span>{props.nameOf(state.customers, job.customerId)} · {job.note}</span>
+                {lines.length > 0 && (
+                  <span className="muted">
+                    Planned: {lines.map((l) =>
+                      `${qtyFmt(l.qtyPlanned)} × ${state.parts.find((p) => p.id === l.partId)?.partNumber ?? "?"}`,
+                    ).join(", ")}
+                  </span>
+                )}
+                {issued.length > 0 && (
+                  <span className="muted">
+                    Issued: {issued.slice(0, 4).map((m) =>
+                      `${qtyFmt(m.qty)} × ${state.parts.find((p) => p.id === m.partId)?.partNumber ?? "?"}`,
+                    ).join(", ")}{issued.length > 4 ? "…" : ""}
+                  </span>
+                )}
+              </div>
+              {can("issue") && (
+                <div className="tech-actions">
+                  <button className="btn primary" onClick={() => props.startMove("issue", "", "", job.id)}>
+                    Issue part to {job.number}
+                  </button>
+                  <button className="btn" onClick={() => props.startMove("return", "", "", job.id)}>
+                    Return part
+                  </button>
+                </div>
+              )}
+            </article>
+          );
+        })}
+      </div>
+    </>
+  );
+}
+
+// ============================================================ Move form
+function MoveForm(props: Shared & { move: MoveProps; tech: boolean }) {
+  const { state, can, move, tech } = props;
+  const [busy, setBusy] = useState(false);
+  const types: [MovementType, string, boolean][] = [
+    ["issue", "Issue to job", can("issue")],
+    ["transfer", "Transfer", can("transfer")],
+    ["return", "Return", can("issue")],
+    ["check_in", "Check in", can("receive")],
+    ["count", "Count", can("count")],
+  ];
+  const visible = types.filter(([, , ok]) => ok);
+  const part = state.parts.find((p) => p.id === move.movePartId);
+  const places = part ? state.stock.filter((s) => s.partId === part.id) : [];
+  const needsFrom = move.moveType === "issue" || move.moveType === "transfer";
+  const needsTo = move.moveType !== "issue";
+
+  // Keep the selected type legal for this role (e.g. tech landing on count).
+  useEffect(() => {
+    if (visible.length && !visible.some(([t]) => t === move.moveType)) {
+      move.setMoveType(visible[0][0]);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [props.user.role]);
+
+  return (
+    <section className="panel move-panel">
+      <div className="move-types" role="tablist" aria-label="Movement type">
+        {visible.map(([t, label]) => (
+          <button key={t} className={move.moveType === t ? "btn primary" : "btn"}
+            onClick={() => move.setMoveType(t)}>{label}</button>
+        ))}
+        <button className="btn scan" onClick={() => props.openScanner("Scan part for movement", (code) => {
+          const found = findPartByCode(state, code);
+          if (found) {
+            move.setMovePartId(found.id);
+            const first = state.stock.find((s) => s.partId === found.id && s.qty > 0);
+            if (first && needsFrom) move.setMoveFrom(first.locationId);
+            props.say(`Selected ${found.partNumber} — ${qtyFmt(onHand(state, found.id))} on hand.`);
+          } else {
+            props.say(`Barcode ${code} isn't in the system yet — ask Parts/Admin to add it.`);
+          }
+        })}>Scan part</button>
+      </div>
+      {visible.length === 0 && <p className="notice">Your role cannot record movements. Ask Admin to check the permission matrix.</p>}
+
+      <label className="field">Part
+        <PartPicker state={state} value={move.movePartId} big={tech}
+          onChange={(id) => {
+            move.setMovePartId(id);
+            const first = state.stock.find((s) => s.partId === id && s.qty > 0);
+            if (first && needsFrom) move.setMoveFrom(first.locationId);
+          }} />
+      </label>
+      {part && (
+        <p className="muted">
+          {part.description} · {qtyFmt(onHand(state, part.id))} {props.nameOf(state.units, part.unitId)} on hand
+          {places.filter((s) => s.qty !== 0).map((s) => (
+            <span key={s.locationId} className="chip">{props.locCode(s.locationId)} · {qtyFmt(s.qty)}</span>
+          ))}
+        </p>
+      )}
+
+      <div className="field">
+        <span>{move.moveType === "count" ? "Counted qty on hand" : "Quantity"}</span>
+        <div className="qty-stepper">
+          <button className="btn qty-btn" aria-label="Decrease quantity"
+            onClick={() => move.setMoveQty(Math.max(1, move.moveQty - 1))}>−</button>
+          <input className="input qty-input" type="number" min="0" inputMode="decimal" value={move.moveQty}
+            onChange={(e) => move.setMoveQty(Number(e.target.value))} />
+          <button className="btn qty-btn" aria-label="Increase quantity"
+            onClick={() => move.setMoveQty(move.moveQty + 1)}>+</button>
+        </div>
+      </div>
+
+      {needsFrom && (
+        <label className="field">From location
+          <select className="input big-input" value={move.moveFrom} onChange={(e) => move.setMoveFrom(e.target.value)}>
+            <option value="">Choose where it is…</option>
+            {state.locations.map((l) => {
+              const qty = part ? state.stock.find((s) => s.partId === part.id && s.locationId === l.id)?.qty ?? 0 : null;
+              return <option key={l.id} value={l.id}>{l.code} — {l.name}{qty !== null ? ` (${qtyFmt(qty)} here)` : ""}</option>;
+            })}
+          </select>
+        </label>
+      )}
+      {needsTo && (
+        <label className="field">{move.moveType === "transfer" ? "To location" : "Location"}
+          <select className="input big-input" value={move.moveTo} onChange={(e) => move.setMoveTo(e.target.value)}>
+            <option value="">Choose destination…</option>
+            {state.locations.map((l) => (
+              <option key={l.id} value={l.id}>{l.code} — {l.name}</option>
+            ))}
+          </select>
+        </label>
+      )}
+      {(move.moveType === "issue" || move.moveType === "return") && (
+        <label className="field">Job{move.moveType === "return" ? " (optional)" : ""}
+          <select className="input big-input" value={move.moveJobId} onChange={(e) => move.setMoveJobId(e.target.value)}>
+            <option value="">Choose a job…</option>
+            {state.jobs.filter((j) => j.status === "open").map((j) => (
+              <option key={j.id} value={j.id}>{j.number} — {props.nameOf(state.customers, j.customerId)} {j.note}</option>
+            ))}
+          </select>
+        </label>
+      )}
+
+      <button className="btn primary huge" disabled={busy || visible.length === 0} onClick={() => {
+        setBusy(true);
+        void move.doMovement().finally(() => setBusy(false));
+      }}>
+        {busy ? "Recording…" : `Record ${move.moveType.replace("_", " ")}`}
+      </button>
+      <p className="muted small">
+        Recorded under {props.user.name}. Simultaneous issues are serialized by
+        the database — if someone took the last unit first, you&apos;ll see exactly
+        how many are left.
+      </p>
+    </section>
+  );
+}
+
+/** Searchable part picker — a 200-part <select> is unusable on a phone. */
+function PartPicker({ state, value, onChange, placeholder, big }: {
+  state: AppState; value: string; onChange: (id: string) => void;
+  placeholder?: string; big?: boolean;
+}) {
+  const selected = state.parts.find((p) => p.id === value);
+  const [query, setQuery] = useState("");
+  const [open, setOpen] = useState(false);
+  const q = query.trim().toLowerCase();
+  const results = (q
+    ? state.parts.filter((p) => `${p.partNumber} ${p.barcode} ${p.description}`.toLowerCase().includes(q))
+    : state.parts
+  ).slice(0, 12);
+  return (
+    <span className="picker">
+      <input
+        className={`input ${big ? "huge-input" : ""}`}
+        placeholder={selected ? `${selected.partNumber} — ${selected.description}` : (placeholder ?? "Search part number, barcode, description")}
+        value={open ? query : ""}
+        onFocus={() => { setOpen(true); setQuery(""); }}
+        onChange={(e) => { setQuery(e.target.value); setOpen(true); }}
+        autoComplete="off"
+      />
+      {open && (
+        <span className="picker-list">
+          {results.map((p) => (
+            <button key={p.id} type="button" className="picker-item"
+              onClick={() => { onChange(p.id); setOpen(false); setQuery(""); }}>
+              <strong>{p.partNumber}</strong> {p.description}
+              <span className="muted"> · {qtyFmt(onHand(state, p.id))} on hand
+                {state.stock.filter((s) => s.partId === p.id && s.qty !== 0)
+                  .map((s) => ` · ${state.locations.find((l) => l.id === s.locationId)?.code ?? "?"} ${qtyFmt(s.qty)}`).join("")}
+              </span>
+            </button>
+          ))}
+          {results.length === 0 && <span className="picker-item muted">No parts match — scan the barcode instead.</span>}
+          <button type="button" className="picker-item muted" onClick={() => setOpen(false)}>Close</button>
+        </span>
+      )}
+    </span>
+  );
+}
+
+// ============================================================ Part detail
+function PartDetail(props: Shared & { partId: string; onClose: () => void }) {
+  const { state, can } = props;
+  const [editing, setEditing] = useState(false);
+  const part = state.parts.find((p) => p.id === props.partId);
+  if (!part) {
+    return (
+      <div className="overlay" role="dialog" aria-label="Part">
+        <div className="sheet">
+          <p className="notice">That part no longer exists.</p>
+          <button className="btn" onClick={props.onClose}>Close</button>
+        </div>
+      </div>
+    );
+  }
+  const places = state.stock.filter((s) => s.partId === part.id);
+  const history = state.movements.filter((m) => m.partId === part.id).slice(0, 12);
+  return (
+    <div className="overlay" role="dialog" aria-label={`Part ${part.partNumber}`}>
+      <div className="sheet wide">
+        <div className="row-between wrap">
+          <h2 className="no-margin">{part.partNumber}</h2>
+          <button className="btn ghost" onClick={props.onClose}>Close ✕</button>
+        </div>
+        <p>{part.description}</p>
+        <p className="muted">
+          {props.nameOf(state.categories, part.categoryId)} · {props.nameOf(state.suppliers, part.supplierId)}
+          {part.barcode && <> · barcode {part.barcode}</>}
+          {" "}· reorder at {qtyFmt(part.reorderPoint)}
+          {part.leadTimeDays ? ` · lead time ${part.leadTimeDays} days` : ""}
+          {can("see_costs") && <> · cost {money2(part.cost)}</>}
+        </p>
+        <p className="big-total">
+          {qtyFmt(onHand(state, part.id))} {props.nameOf(state.units, part.unitId)} on hand
+          {onHand(state, part.id) <= part.reorderPoint && <span className="low"> · low stock</span>}
+        </p>
+
+        <h3>Stock by location</h3>
+        {places.filter((s) => s.qty !== 0).length === 0
+          ? <p className="muted">No stock anywhere. Check it in to a location.</p>
+          : (
+            <ul className="list">
+              {places.filter((s) => s.qty !== 0).map((s) => {
+                const loc = state.locations.find((l) => l.id === s.locationId);
+                return (
+                  <li key={s.locationId} className="row-between wrap">
+                    <span><strong>{loc?.code}</strong> {loc?.name} — <strong>{qtyFmt(s.qty)}</strong></span>
+                    <span className="row tight">
+                      {can("issue") && <button className="btn small primary" onClick={() => props.startMove("issue", part.id, s.locationId)}>Issue</button>}
+                      {can("transfer") && <button className="btn small" onClick={() => props.startMove("transfer", part.id, s.locationId)}>Transfer</button>}
+                      {can("count") && <button className="btn small" onClick={() => props.startMove("count", part.id)}>Count</button>}
+                    </span>
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+        <div className="row">
+          {can("receive") && <button className="btn" onClick={() => props.startMove("check_in", part.id)}>Check in</button>}
+          {can("issue") && <button className="btn" onClick={() => props.startMove("return", part.id)}>Return</button>}
+          {can("edit_parts") && (
+            <button className="btn" onClick={() => setEditing(!editing)}>{editing ? "Close edit" : "Edit part"}</button>
+          )}
+        </div>
+
+        {editing && can("edit_parts") && (
+          <PartForm {...props} editing={part} onDone={() => setEditing(false)} />
+        )}
+
+        <BinLabel part={part} locations={places.filter((s) => s.qty !== 0)
+          .map((s) => state.locations.find((l) => l.id === s.locationId)).filter((l): l is Location => !!l)} />
+
+        <h3>Recent movements</h3>
+        {history.length === 0 ? <p className="muted">No movements yet.</p> : (
+          <ul className="list">
+            {history.map((m) => (
+              <li key={m.id}>
+                <strong>{m.type.replace("_", " ")}</strong> {qtyFmt(m.qty)}
+                {m.fromLocationId && <> from {props.locCode(m.fromLocationId)}</>}
+                {m.toLocationId && <> to {props.locCode(m.toLocationId)}</>}
+                {m.jobId && <> for {state.jobs.find((j) => j.id === m.jobId)?.number}</>}
+                {" "}· {m.userName} · {new Date(m.createdAt).toLocaleString()}
+              </li>
+            ))}
+          </ul>
+        )}
+      </div>
+    </div>
+  );
+}
+
+/** Printable QR bin label (QR encodes the part number; scanner reads it back). */
+function BinLabel({ part, locations }: { part: Part; locations: Location[] }) {
+  const [cells, setCells] = useState<{ size: number; dark: boolean[] } | null>(null);
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const { QRCodeWriter, BarcodeFormat } = await import("@zxing/library");
+        const matrix = new QRCodeWriter().encode(part.partNumber, BarcodeFormat.QR_CODE, 0, 0, new Map());
+        const size = matrix.getWidth();
+        const dark: boolean[] = [];
+        for (let y = 0; y < size; y++) {
+          for (let x = 0; x < size; x++) dark.push(matrix.get(x, y));
+        }
+        if (!cancelled) setCells({ size, dark });
+      } catch { /* label still prints with text */ }
+    })();
+    return () => { cancelled = true; };
+  }, [part.partNumber]);
+
+  return (
+    <section className="panel label-panel">
+      <div className="row-between">
+        <h3 className="no-margin">Bin label</h3>
+        <button className="btn small" onClick={() => window.print()}>Print label</button>
+      </div>
+      <div className="print-label">
+        {cells && (
+          <svg className="qr" viewBox={`0 0 ${cells.size} ${cells.size}`} role="img"
+            aria-label={`QR code for ${part.partNumber}`}>
+            <rect width={cells.size} height={cells.size} fill="#fff" />
+            {cells.dark.map((d, i) => d ? (
+              <rect key={i} x={i % cells.size} y={Math.floor(i / cells.size)} width="1" height="1" fill="#000" />
+            ) : null)}
+          </svg>
+        )}
+        <div>
+          <strong className="label-part">{part.partNumber}</strong>
+          <div>{part.description}</div>
+          {locations.length > 0 && <div>{locations.map((l) => l.code).join(" · ")}</div>}
+          {part.barcode && <div className="muted small">{part.barcode}</div>}
+        </div>
+      </div>
+      <p className="muted small">Stick it on the bin — scanning it opens this part.</p>
+    </section>
+  );
+}
+
+function MovementList({ state, locCode, limit }: {
+  state: AppState; locCode: (id: string | null) => string; limit: number;
+}) {
+  if (state.movements.length === 0) {
+    return <p className="muted">No movements yet. Scan a part to record the first one.</p>;
+  }
+  return (
+    <ul className="list">
+      {state.movements.slice(0, limit).map((m) => (
+        <li key={m.id}>
+          <strong>{String(m.type ?? "").replace("_", " ")}</strong> {qtyFmt(m.qty)} ×{" "}
+          {state.parts.find((p) => p.id === m.partId)?.partNumber}
+          {m.fromLocationId && <> from {locCode(m.fromLocationId)}</>}
+          {m.toLocationId && <> to {locCode(m.toLocationId)}</>}
+          {m.jobId && <> for {state.jobs.find((j) => j.id === m.jobId)?.number}</>}
+          {" "}· {m.userName} · {new Date(m.createdAt).toLocaleString()}
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+// ============================================================ Login
 function EmailLogin() {
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
@@ -535,13 +2233,17 @@ function EmailLogin() {
   const [busy, setBusy] = useState(false);
   async function submit() {
     const sb = getSupabase();
-    if (!sb) return;
+    if (!sb) { setError("Supabase client unavailable — check the Vercel env vars and redeploy."); return; }
     setBusy(true);
     setError("");
-    const { error } = await sb.auth.signInWithPassword({ email: email.trim(), password });
-    setBusy(false);
-    if (error) setError(error.message);
-    // On success the auth listener in App loads the business.
+    try {
+      const { error } = await sb.auth.signInWithPassword({ email: email.trim(), password });
+      if (error) setError(error.message);
+    } catch (e) {
+      setError(friendlyError(e));
+    } finally {
+      setBusy(false);
+    }
   }
   return (
     <div className="shell narrow">
@@ -560,7 +2262,7 @@ function EmailLogin() {
           onChange={(e) => setPassword(e.target.value)}
           onKeyDown={(e) => { if (e.key === "Enter") void submit(); }} /></label>
       </div>
-      <button className="btn primary" disabled={busy || !email.trim() || !password} onClick={() => void submit()}>
+      <button className="btn primary huge" disabled={busy || !email.trim() || !password} onClick={() => void submit()}>
         {busy ? "Signing in…" : "Sign in"}
       </button>
       {error && <p className="notice">{error}</p>}
@@ -573,214 +2275,50 @@ function PinLogin({ state, onLogin }: { state: AppState; onLogin: (m: Member) =>
   const [picked, setPicked] = useState<Member | null>(null);
   const [pin, setPin] = useState("");
   const [error, setError] = useState("");
-  return (
-    <div className="shell narrow">
-      <h1>{state.businessName}</h1>
-      {!isSupabaseConfigured && <p className="badge">DEMO MODE — local seeded data. PINs shown for click-through; live mode (with Supabase env vars set) uses email login instead — no PIN fast-switch yet.</p>}
-      <h2>Who&apos;s working?</h2>
-      <div className="cards">
-        {state.members.filter((m) => m.active).map((m) => (
-          <button key={m.id} className={picked?.id === m.id ? "card selected" : "card"} onClick={() => { setPicked(m); setPin(""); setError(""); }}>
-            <h3>{m.name}</h3><p>{m.role}{!isSupabaseConfigured && <> · PIN {m.pin}</>}</p>
-          </button>
-        ))}
-      </div>
-      {picked && (
-        <div className="row">
-          <input className="input" type="password" inputMode="numeric" placeholder={`PIN for ${picked.name}`}
-            value={pin} onChange={(e) => setPin(e.target.value)}
-            onKeyDown={(e) => { if (e.key === "Enter") submit(); }} />
-          <button className="btn primary" onClick={submit}>Sign in</button>
-        </div>
-      )}
-      {error && <p className="notice">{error}</p>}
-    </div>
-  );
   function submit() {
     if (!picked) return;
     if (pin === picked.pin) onLogin(picked);
     else setError("Wrong PIN.");
   }
-}
-
-function MovementList({ state, locCode, limit }: { state: AppState; locCode: (id: string | null) => string; limit: number }) {
-  if (state.movements.length === 0) return <p className="muted">No movements yet. Scan a part to record the first one.</p>;
   return (
-    <ul className="list">
-      {state.movements.slice(0, limit).map((m) => (
-        <li key={m.id}>
-          <strong>{m.type.replace("_", " ")}</strong> {m.qty} × {state.parts.find((p) => p.id === m.partId)?.partNumber}
-          {m.fromLocationId && <> from {locCode(m.fromLocationId)}</>}
-          {m.toLocationId && <> to {locCode(m.toLocationId)}</>}
-          {m.jobId && <> for {state.jobs.find((j) => j.id === m.jobId)?.number}</>}
-          {" "}· {m.userName} · {new Date(m.createdAt).toLocaleString()}
-        </li>
-      ))}
-    </ul>
-  );
-}
-
-function AddJob({ state, onAdd, say }: {
-  state: AppState;
-  /** Adds the job (Supabase insert in live mode, local in demo). Returns an error message or null. */
-  onAdd: (number: string, customerId: string, note: string) => Promise<string | null>;
-  say: (m: string) => void;
-}) {
-  const [number, setNumber] = useState("");
-  const [customerId, setCustomerId] = useState(state.customers[0]?.id ?? "");
-  const [note, setNote] = useState("");
-  return (
-    <section className="panel">
-      <h2>Add a job</h2>
-      <div className="grid">
-        <label>Job / RO number<input className="input" value={number} onChange={(e) => setNumber(e.target.value)} placeholder="RO-1044" /></label>
-        <label>Customer<select className="input" value={customerId} onChange={(e) => setCustomerId(e.target.value)}>{state.customers.map((o) => <option key={o.id} value={o.id}>{o.name}</option>)}</select></label>
-        <label>Note<input className="input" value={note} onChange={(e) => setNote(e.target.value)} /></label>
+    <div className="shell narrow">
+      <h1>{state.businessName}</h1>
+      {!isSupabaseConfigured && (
+        <p className="badge">DEMO MODE — local seeded data. PINs shown for click-through; live mode (with Supabase env vars set) uses email login instead — no PIN fast-switch yet.</p>
+      )}
+      <h2>Who&apos;s working?</h2>
+      <div className="cards">
+        {state.members.filter((m) => m.active).map((m) => (
+          <button key={m.id} className={picked?.id === m.id ? "card selected" : "card"}
+            onClick={() => { setPicked(m); setPin(""); setError(""); }}>
+            <h3>{m.name}</h3>
+            <p>{m.role}{m.role === "tech" ? " · phone flow" : " · admin"}{!isSupabaseConfigured && <> · PIN {m.pin}</>}</p>
+          </button>
+        ))}
       </div>
-      <button className="btn primary" onClick={() => {
-        if (!number.trim()) { say("Job number is required."); return; }
-        void onAdd(number.trim(), customerId, note).then((err) => {
-          if (err) { say(err); return; }
-          setNumber(""); setNote(""); say(`Job ${number} added.`);
-        });
-      }}>Add job</button>
-    </section>
-  );
-}
-
-function Settings({ state, setState, say, can, live }: {
-  state: AppState; setState: (s: AppState) => void; say: (m: string) => void; can: (p: Permission) => boolean;
-  /** Live mode: every setState writes through to Supabase, so the business
-   *  name is edited as a draft and saved on blur (not per keystroke). */
-  live: boolean;
-}) {
-  const lists: { key: "categories" | "units" | "suppliers" | "customers"; label: string }[] = [
-    { key: "categories", label: "Part categories" }, { key: "units", label: "Units" },
-    { key: "suppliers", label: "Suppliers" }, { key: "customers", label: "Customers" },
-  ];
-  const [draft, setDraft] = useState<Record<string, string>>({});
-  const [nameDraft, setNameDraft] = useState(state.businessName);
-  useEffect(() => { setNameDraft(state.businessName); }, [state.businessName]);
-  const [locDraft, setLocDraft] = useState({ code: "", name: "" });
-  return (
-    <main>
-      <h2>Settings</h2>
-      <section className="panel">
-        <h3>Business</h3>
-        <div className="grid">
-          <label>Business name<input className="input"
-            value={live ? nameDraft : state.businessName}
-            onChange={(e) => { if (live) setNameDraft(e.target.value); else setState({ ...state, businessName: e.target.value }); }}
-            onBlur={() => { if (live && nameDraft.trim() && nameDraft !== state.businessName) setState({ ...state, businessName: nameDraft.trim() }); }}
-          /></label>
-          <label>Default category<select className="input" value={state.defaultCategoryId} onChange={(e) => setState({ ...state, defaultCategoryId: e.target.value })}>{state.categories.map((o) => <option key={o.id} value={o.id}>{o.name}</option>)}</select></label>
-          <label>Default unit<select className="input" value={state.defaultUnitId} onChange={(e) => setState({ ...state, defaultUnitId: e.target.value })}>{state.units.map((o) => <option key={o.id} value={o.id}>{o.name}</option>)}</select></label>
-          <label className="check"><input type="checkbox" checked={state.allowNegative} onChange={(e) => setState({ ...state, allowNegative: e.target.checked })} /> Allow issuing below zero (flagged in reports)</label>
+      {picked && (
+        <div className="row">
+          <input className="input huge-input" type="password" inputMode="numeric" placeholder={`PIN for ${picked.name}`}
+            value={pin} onChange={(e) => setPin(e.target.value)}
+            onKeyDown={(e) => { if (e.key === "Enter") submit(); }} />
+          <button className="btn primary huge" onClick={submit}>Sign in</button>
         </div>
-      </section>
-
-      {can("manage_people") && (
-        <section className="panel">
-          <h3>People &amp; roles</h3>
-          <ul className="list">
-            {state.members.map((m) => (
-              <li key={m.id} className="row-between">
-                <span>{m.name}</span>
-                <select className="input slim" value={m.role} disabled={m.role === "owner"} onChange={(e) => {
-                  const role = e.target.value as Role;
-                  setState({ ...state, members: state.members.map((x) => x.id === m.id ? { ...x, role } : x) });
-                  say(`${m.name} is now ${role}.`);
-                }}>
-                  {(["owner", "admin", "parts", "tech"] as Role[]).map((r) => <option key={r} value={r}>{r}</option>)}
-                </select>
-              </li>
-            ))}
-          </ul>
-          <p className="muted">{live
-            ? "Invite by email via Supabase Auth (Dashboard → Authentication → Users), then add the membership row — README step 3. There is no PIN fast-switch in live mode yet."
-            : "Production: invite by email via Supabase Auth, PINs hashed server-side. The last active owner cannot be removed (enforced in schema.sql)."}</p>
-        </section>
       )}
-
-      <section className="panel">
-        <h3>Permission matrix</h3>
-        <table className="table">
-          <thead><tr><th>Permission</th>{(["admin", "parts", "tech"] as Role[]).map((r) => <th key={r}>{r}</th>)}</tr></thead>
-          <tbody>
-            {ALL_PERMISSIONS.map((p) => (
-              <tr key={p}><td>{p.replace(/_/g, " ")}</td>
-                {(["admin", "parts", "tech"] as Role[]).map((r) => (
-                  <td key={r}><input type="checkbox" checked={state.permissions[r].includes(p)} onChange={(e) => {
-                    const perms = e.target.checked
-                      ? [...state.permissions[r], p]
-                      : state.permissions[r].filter((x) => x !== p);
-                    setState({ ...state, permissions: { ...state.permissions, [r]: perms } });
-                  }} /></td>
-                ))}
-              </tr>
-            ))}
-          </tbody>
-        </table>
-        <p className="muted">Owner always has full access. {live
-          ? "These are enforced by Row-Level Security in the database, not just the UI — changing a role here changes what that person can actually do."
-          : "In production these are enforced by Row-Level Security, not just the UI."}</p>
-      </section>
-
-      {lists.map(({ key, label }) => (
-        <section className="panel" key={key}>
-          <h3>{label}</h3>
-          <ul className="list">{state[key].map((o) => <li key={o.id}>{o.name}</li>)}</ul>
-          <div className="row">
-            <input className="input" placeholder={`New ${label.toLowerCase().replace(/s$/, "")}`}
-              value={draft[key] ?? ""} onChange={(e) => setDraft({ ...draft, [key]: e.target.value })} />
-            <button className="btn" onClick={() => {
-              const name = (draft[key] ?? "").trim();
-              if (!name) return;
-              if (state[key].some((o) => o.name.toLowerCase() === name.toLowerCase())) { say("Already in the list."); return; }
-              setState({ ...state, [key]: [...state[key], { id: uid(key.slice(0, 3)), name }] });
-              setDraft({ ...draft, [key]: "" });
-            }}>Add</button>
-          </div>
-        </section>
-      ))}
-
-      {can("edit_locations") && (
-        <section className="panel">
-          <h3>Locations</h3>
-          <ul className="list">{state.locations.map((l) => <li key={l.id}><strong>{l.code}</strong> — {l.name}</li>)}</ul>
-          <div className="row">
-            <input className="input" placeholder="Code, e.g. BIN-D4" value={locDraft.code}
-              onChange={(e) => setLocDraft({ ...locDraft, code: e.target.value })} />
-            <input className="input" placeholder="Name, e.g. Top shelf" value={locDraft.name}
-              onChange={(e) => setLocDraft({ ...locDraft, name: e.target.value })} />
-            <button className="btn" onClick={() => {
-              const code = locDraft.code.trim().toUpperCase();
-              if (!code) { say("Location code is required."); return; }
-              if (state.locations.some((l) => l.code.toLowerCase() === code.toLowerCase())) { say("That location code already exists."); return; }
-              setState({ ...state, locations: [...state.locations, { id: uid("loc"), code, name: locDraft.name.trim() }] });
-              setLocDraft({ code: "", name: "" });
-              say(`Location ${code} added.`);
-            }}>Add</button>
-          </div>
-        </section>
-      )}
-
-      <section className="panel">
-        <h3>Data</h3>
-        <p className="muted">{isSupabaseConfigured
-          ? "Connected to Supabase: shared live data, RLS-enforced."
-          : "Demo mode: data lives in this browser only. Add Supabase env vars (see README) for shared multi-user data."}</p>
-        <button className="btn" onClick={() => downloadCsv(state)}>Export movements CSV</button>{" "}
-        {!isSupabaseConfigured && (
-          <button className="btn ghost" onClick={() => { localStorage.removeItem(LS_KEY); setState(seedState()); say("Demo data reset."); }}>Reset demo data</button>
-        )}
-      </section>
-    </main>
+      {error && <p className="notice">{error}</p>}
+    </div>
   );
 }
 
+// ============================================================ CSV export
+function saveCsv(filename: string, rows: string[][]) {
+  const text = rows.map((r) => r.map((v) => `"${String(v).replace(/"/g, '""')}"`).join(",")).join("\n");
+  const url = URL.createObjectURL(new Blob([text], { type: "text/csv" }));
+  const a = document.createElement("a");
+  a.href = url; a.download = filename; a.click();
+  URL.revokeObjectURL(url);
+}
 function downloadCsv(state: AppState) {
-  const rows = [["created_at", "type", "part_number", "qty", "from", "to", "job", "user"].join(",")];
+  const rows = [["created_at", "type", "part_number", "qty", "from", "to", "job", "user"]];
   for (const m of state.movements) {
     rows.push([
       m.createdAt, m.type,
@@ -790,10 +2328,25 @@ function downloadCsv(state: AppState) {
       state.locations.find((l) => l.id === m.toLocationId)?.code ?? "",
       state.jobs.find((j) => j.id === m.jobId)?.number ?? "",
       m.userName,
-    ].map((v) => `"${String(v).replace(/"/g, '""')}"`).join(","));
+    ]);
   }
-  const url = URL.createObjectURL(new Blob([rows.join("\n")], { type: "text/csv" }));
-  const a = document.createElement("a");
-  a.href = url; a.download = "movements.csv"; a.click();
-  URL.revokeObjectURL(url);
+  saveCsv("movements.csv", rows);
+}
+function downloadReorderCsv(state: AppState, props: Shared) {
+  const rows = [["part_number", "description", "on_hand", "reorder_point", "supplier", "lead_time_days"]];
+  for (const p of props.lowStock) {
+    rows.push([p.partNumber, p.description, String(onHand(state, p.id)),
+      String(p.reorderPoint), props.nameOf(state.suppliers, p.supplierId), String(p.leadTimeDays)]);
+  }
+  saveCsv("reorder.csv", rows);
+}
+function downloadPartsCsv(state: AppState, props: Shared) {
+  const rows = [["part_number", "barcode", "description", "category", "unit", "supplier", "cost", "reorder_point", "on_hand"]];
+  for (const p of state.parts) {
+    rows.push([p.partNumber, p.barcode, p.description,
+      props.nameOf(state.categories, p.categoryId), props.nameOf(state.units, p.unitId),
+      props.nameOf(state.suppliers, p.supplierId), String(p.cost),
+      String(p.reorderPoint), String(onHand(state, p.id))]);
+  }
+  saveCsv("parts.csv", rows);
 }

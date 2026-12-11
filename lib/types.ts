@@ -1,5 +1,16 @@
 export type Role = "owner" | "admin" | "parts" | "tech";
 
+export const ROLES: Role[] = ["owner", "admin", "parts", "tech"];
+export function asRole(v: unknown): Role {
+  return ROLES.includes(v as Role) ? (v as Role) : "tech";
+}
+
+/** structuredClone is missing on older Safari (<15.4) and throwing during
+ *  first render white-screens the app; JSON clone is enough for AppState. */
+export function deepClone<T>(v: T): T {
+  return JSON.parse(JSON.stringify(v)) as T;
+}
+
 export type Permission =
   | "receive" | "issue" | "transfer" | "count"
   | "edit_parts" | "edit_jobs" | "edit_locations"
@@ -28,6 +39,8 @@ export interface Part {
 }
 export interface StockRow { partId: string; locationId: string; qty: number }
 export interface Job { id: string; number: string; customerId: string; status: "open" | "done"; note: string }
+/** Planned material for a job (shortage warnings); issued qty comes from movements. */
+export interface JobLine { id: string; jobId: string; partId: string; qtyPlanned: number }
 export type MovementType = "check_in" | "issue" | "return" | "transfer" | "count";
 export interface Movement {
   id: string; type: MovementType; partId: string; qty: number;
@@ -40,7 +53,7 @@ export interface AppState {
   businessName: string;
   members: Member[];
   categories: ListOption[]; units: ListOption[]; suppliers: ListOption[]; customers: ListOption[];
-  locations: Location[]; parts: Part[]; stock: StockRow[]; jobs: Job[]; movements: Movement[];
+  locations: Location[]; parts: Part[]; stock: StockRow[]; jobs: Job[]; jobLines: JobLine[]; movements: Movement[];
   permissions: Record<Role, Permission[]>;
   allowNegative: boolean;
   defaultCategoryId: string; defaultUnitId: string;

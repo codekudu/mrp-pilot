@@ -1,4 +1,4 @@
-import { AppState, DEFAULT_PERMISSIONS } from "./types";
+import { AppState, DEFAULT_PERMISSIONS, deepClone } from "./types";
 
 const opt = (id: string, name: string) => ({ id, name });
 
@@ -42,8 +42,14 @@ export function seedState(): AppState {
       { id: "m5", name: "Ben", role: "tech", pin: "6666", active: true },
     ],
     categories, units, suppliers, customers, locations, parts, stock, jobs,
+    jobLines: [
+      { id: "jl1", jobId: "j1", partId: "p1", qtyPlanned: 2 },
+      { id: "jl2", jobId: "j1", partId: "p4", qtyPlanned: 8 },
+      { id: "jl3", jobId: "j2", partId: "p2", qtyPlanned: 1 },
+      { id: "jl4", jobId: "j2", partId: "p3", qtyPlanned: 2 },
+    ],
     movements: [],
-    permissions: structuredClone(DEFAULT_PERMISSIONS),
+    permissions: deepClone(DEFAULT_PERMISSIONS),
     allowNegative: false,
     defaultCategoryId: "cat-filters", defaultUnitId: "unit-ea",
   };

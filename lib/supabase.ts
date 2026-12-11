@@ -1,4 +1,5 @@
 import { createClient, SupabaseClient } from "@supabase/supabase-js";
+import { validateSupabaseConfig } from "./config";
 
 /**
  * Supabase integration layer.
@@ -11,17 +12,33 @@ import { createClient, SupabaseClient } from "@supabase/supabase-js";
  *
  * When they are absent the app runs in clearly-labeled local demo mode
  * (seeded data, lib/store.ts simulating the same movement rules).
+ *
+ * When they are present but malformed, supabaseConfigError explains the
+ * problem and the UI shows a config-error screen. Nothing in this file
+ * may throw during render/effects: createClient() throws on a bad URL,
+ * and that throw used to white-screen the app on the phone.
  */
-const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
-const anonKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
+const config = validateSupabaseConfig(
+  process.env.NEXT_PUBLIC_SUPABASE_URL,
+  process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY,
+);
 
-export const isSupabaseConfigured = Boolean(url && anonKey);
+export const isSupabaseConfigured = config.configured;
+export const supabaseConfigError = config.error;
 
 let client: SupabaseClient | null = null;
+let clientError: string | null = null;
 export function getSupabase(): SupabaseClient | null {
-  if (!isSupabaseConfigured) return null;
-  if (!client) client = createClient(url!, anonKey!);
-  return client;
+  if (!config.configured) return null;
+  if (client) return client;
+  if (clientError) return null;
+  try {
+    client = createClient(config.url, config.anonKey);
+    return client;
+  } catch (e) {
+    clientError = e instanceof Error ? e.message : String(e);
+    return null;
+  }
 }
 
 /** Call the transactional movement RPC. Server is source of truth. */
@@ -47,19 +64,6 @@ export async function applyMovementRpc(args: {
   return data;
 }
 
-/** Subscribe to live stock changes so other users' screens update. */
-export function subscribeStock(businessId: string, onChange: () => void) {
-  const sb = getSupabase();
-  if (!sb) return () => {};
-  const channel = sb
-    .channel(`stock-${businessId}`)
-    .on("postgres_changes",
-      { event: "*", schema: "public", table: "stock", filter: `business_id=eq.${businessId}` },
-      onChange)
-    .subscribe();
-  return () => { void sb.removeChannel(channel); };
-}
-
 /**
  * Subscribe to every shared table the screens render from, so any other
  * user's change (a movement, a new part/job, a list or settings edit)
@@ -67,18 +71,30 @@ export function subscribeStock(businessId: string, onChange: () => void) {
  * changed" signal — it re-reads server truth, never the payload.
  * Tables must be in the supabase_realtime publication (supabase/schema.sql
  * adds them; existing projects: run supabase/realtime.sql once).
+ *
+ * Never throws: realtime is a nice-to-have (manual refresh still works),
+ * so any failure here — publication not set up, channel already
+ * subscribed, websocket blocked — is swallowed. The channel topic gets a
+ * random suffix because reusing a topic that is still subscribed makes
+ * .on() throw ("cannot add postgres_changes callbacks ... after
+ * subscribe()"), e.g. on sign-out/sign-in before removeChannel finishes.
  */
 export function subscribeBusiness(businessId: string, onChange: () => void) {
   const sb = getSupabase();
   if (!sb) return () => {};
-  const tables = ["stock", "movements", "parts", "jobs", "locations",
-    "categories", "units", "suppliers", "customers", "memberships", "settings"];
-  let channel = sb.channel(`live-${businessId}`);
-  for (const table of tables) {
-    channel = channel.on("postgres_changes",
-      { event: "*", schema: "public", table, filter: `business_id=eq.${businessId}` },
-      onChange);
+  try {
+    const tables = ["stock", "movements", "parts", "jobs", "locations",
+      "categories", "units", "suppliers", "customers", "memberships", "settings"];
+    const suffix = Math.random().toString(36).slice(2, 10);
+    let channel = sb.channel(`live-${businessId}-${suffix}`);
+    for (const table of tables) {
+      channel = channel.on("postgres_changes",
+        { event: "*", schema: "public", table, filter: `business_id=eq.${businessId}` },
+        () => { try { onChange(); } catch { /* refresh errors are handled by caller */ } });
+    }
+    channel.subscribe(() => { /* status ignored: live updates are best-effort */ });
+    return () => { try { void sb.removeChannel(channel); } catch { /* ignore */ } };
+  } catch {
+    return () => {};
   }
-  channel.subscribe();
-  return () => { void sb.removeChannel(channel); };
 }

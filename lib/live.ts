@@ -2,8 +2,9 @@ import { SupabaseClient } from "@supabase/supabase-js";
 import { applyMovementRpc } from "./supabase";
 import { newIdempotencyKey } from "./store";
 import {
-  AppState, DEFAULT_PERMISSIONS, Job, ListOption, Location, Member,
-  Movement, MovementType, Part, Permission, Role, StockRow,
+  ALL_PERMISSIONS, AppState, DEFAULT_PERMISSIONS, Job, ListOption, Location,
+  JobLine, Member, Movement, MovementType, Part, Permission, Role, StockRow, asRole,
+  deepClone,
 } from "./types";
 
 /**
@@ -30,6 +31,7 @@ const num = (v: unknown, fallback = 0): number => {
   const n = typeof v === "number" ? v : Number(v);
   return Number.isFinite(n) ? n : fallback;
 };
+const str = (v: unknown): string => (typeof v === "string" ? v : v == null ? "" : String(v));
 
 /** The signed-in user's first active membership, if any. */
 export async function loadMyMembership(
@@ -44,20 +46,14 @@ export async function loadMyMembership(
     .order("created_at", { ascending: true })
     .limit(1);
   if (error) throw error;
-  const row = rows?.[0];
-  if (!row) return null;
-  const { data: biz, error: bizError } = await sb
-    .from("businesses")
-    .select("name")
-    .eq("id", row.business_id)
-    .maybeSingle();
-  if (bizError) throw bizError;
+  const row = Array.isArray(rows) ? rows[0] : undefined;
+  if (!row || !row.business_id) return null;
   return {
-    businessId: row.business_id as string,
+    businessId: str(row.business_id),
     member: {
       id: userId,
-      name: (row.display_name as string) ?? "—",
-      role: row.role as Role,
+      name: str(row.display_name) || "—",
+      role: asRole(row.role),
       pin: "",
       active: true,
     },
@@ -70,7 +66,7 @@ export async function loadLiveState(
   businessId: string,
 ): Promise<AppState> {
   const [bizRes, membersRes, catsRes, unitsRes, supsRes, custsRes, locsRes,
-    partsRes, jobsRes, stockRes, movsRes, settingsRes] = await Promise.all([
+    partsRes, jobsRes, stockRes, movsRes, settingsRes, jobLinesRes] = await Promise.all([
     sb.from("businesses").select("name").eq("id", businessId).maybeSingle(),
     sb.from("memberships").select("user_id, display_name, role, active").eq("business_id", businessId).order("display_name"),
     sb.from("categories").select("id, name").eq("business_id", businessId).order("name"),
@@ -83,66 +79,72 @@ export async function loadLiveState(
     sb.from("stock").select("part_id, location_id, qty").eq("business_id", businessId),
     sb.from("movements").select("id, type, part_id, qty, from_location_id, to_location_id, job_id, user_id, idempotency_key, note, created_at").eq("business_id", businessId).order("created_at", { ascending: false }).limit(500),
     sb.from("settings").select("permissions, allow_negative, default_category_id, default_unit_id").eq("business_id", businessId).maybeSingle(),
+    sb.from("job_lines").select("id, job_id, part_id, qty_planned").eq("business_id", businessId),
   ]);
   for (const r of [bizRes, membersRes, catsRes, unitsRes, supsRes, custsRes, locsRes,
-    partsRes, jobsRes, stockRes, movsRes, settingsRes]) {
+    partsRes, jobsRes, stockRes, movsRes, settingsRes, jobLinesRes]) {
     if (r.error) throw r.error;
   }
 
   const members: Member[] = (membersRes.data ?? []).map((m) => ({
-    id: m.user_id as string,
-    name: (m.display_name as string) ?? "—",
-    role: m.role as Role,
+    id: str(m.user_id),
+    name: str(m.display_name) || "—",
+    role: asRole(m.role),
     pin: "",
     active: m.active !== false,
   }));
   const nameByUserId = new Map(members.map((m) => [m.id, m.name]));
   const opts = (rows: unknown): ListOption[] =>
-    ((rows as { id: string; name: string }[] | null) ?? []).map((o) => ({ id: o.id, name: o.name }));
+    (Array.isArray(rows) ? rows : [])
+      .map((o) => ({ id: str((o as { id?: unknown })?.id), name: str((o as { name?: unknown })?.name) }))
+      .filter((o) => o.id);
 
   const categories = opts(catsRes.data);
   const units = opts(unitsRes.data);
   const suppliers = opts(supsRes.data);
   const customers = opts(custsRes.data);
   const locations: Location[] = ((locsRes.data as { id: string; code: string; name: string }[] | null) ?? [])
-    .map((l) => ({ id: l.id, code: l.code, name: l.name ?? "" }));
+    .map((l) => ({ id: str(l.id), code: str(l.code), name: str(l.name) })).filter((l) => l.id);
   const parts: Part[] = ((partsRes.data as Record<string, unknown>[] | null) ?? []).map((p) => ({
-    id: p.id as string,
-    partNumber: (p.part_number as string) ?? "",
-    barcode: (p.barcode as string | null) ?? "",
-    description: (p.description as string) ?? "",
-    categoryId: (p.category_id as string | null) ?? "",
-    unitId: (p.unit_id as string | null) ?? "",
-    supplierId: (p.supplier_id as string | null) ?? "",
+    id: str(p.id),
+    partNumber: str(p.part_number),
+    barcode: str(p.barcode),
+    description: str(p.description),
+    categoryId: str(p.category_id),
+    unitId: str(p.unit_id),
+    supplierId: str(p.supplier_id),
     cost: num(p.cost),
     reorderPoint: num(p.reorder_point),
     leadTimeDays: num(p.lead_time_days),
   }));
   const jobs: Job[] = ((jobsRes.data as Record<string, unknown>[] | null) ?? []).map((j) => ({
-    id: j.id as string,
-    number: (j.number as string) ?? "",
-    customerId: (j.customer_id as string | null) ?? "",
+    id: str(j.id),
+    number: str(j.number),
+    customerId: str(j.customer_id),
     status: (j.status as "open" | "done") ?? "open",
-    note: (j.note as string) ?? "",
+    note: str(j.note),
   }));
+  const jobLines: JobLine[] = ((jobLinesRes.data as Record<string, unknown>[] | null) ?? []).map((l) => ({
+    id: str(l.id), jobId: str(l.job_id), partId: str(l.part_id), qtyPlanned: num(l.qty_planned),
+  })).filter((l) => l.id && l.jobId && l.partId);
   const stock: StockRow[] = ((stockRes.data as Record<string, unknown>[] | null) ?? []).map((s) => ({
-    partId: s.part_id as string,
-    locationId: s.location_id as string,
+    partId: str(s.part_id),
+    locationId: str(s.location_id),
     qty: num(s.qty),
   }));
   const movements: Movement[] = ((movsRes.data as Record<string, unknown>[] | null) ?? []).map((m) => ({
-    id: m.id as string,
-    type: m.type as MovementType,
-    partId: m.part_id as string,
+    id: str(m.id),
+    type: (["check_in", "issue", "return", "transfer", "count"].includes(str(m.type)) ? str(m.type) : "check_in") as MovementType,
+    partId: str(m.part_id),
     qty: num(m.qty),
     fromLocationId: (m.from_location_id as string | null) ?? null,
     toLocationId: (m.to_location_id as string | null) ?? null,
     jobId: (m.job_id as string | null) ?? null,
-    userId: m.user_id as string,
-    userName: nameByUserId.get(m.user_id as string) ?? "—",
-    idempotencyKey: (m.idempotency_key as string) ?? "",
-    createdAt: (m.created_at as string) ?? "",
-    note: (m.note as string) ?? "",
+    userId: str(m.user_id),
+    userName: nameByUserId.get(str(m.user_id)) ?? "—",
+    idempotencyKey: str(m.idempotency_key),
+    createdAt: str(m.created_at),
+    note: str(m.note),
   }));
 
   const settingsRow = settingsRes.data as {
@@ -151,22 +153,30 @@ export async function loadLiveState(
     default_category_id?: string | null;
     default_unit_id?: string | null;
   } | null;
-  const storedPerms = settingsRow?.permissions ?? {};
-  const permissions = { ...structuredClone(DEFAULT_PERMISSIONS) } as Record<Role, Permission[]>;
+  const rawPerms = settingsRow?.permissions;
+  const storedPerms: Record<string, unknown> =
+    rawPerms && typeof rawPerms === "object" && !Array.isArray(rawPerms)
+      ? (rawPerms as Record<string, unknown>)
+      : {};
+  const permissions = deepClone(DEFAULT_PERMISSIONS);
   for (const role of Object.keys(permissions) as Role[]) {
-    if (Array.isArray(storedPerms[role]) && storedPerms[role].length > 0) {
-      permissions[role] = storedPerms[role] as Permission[];
+    const stored = storedPerms[role];
+    if (Array.isArray(stored) && stored.length > 0) {
+      const valid = stored.filter((x): x is Permission =>
+        ALL_PERMISSIONS.includes(x as Permission));
+      if (valid.length > 0) permissions[role] = valid;
     }
   }
+  permissions.owner = [...ALL_PERMISSIONS];
 
   return {
-    businessName: (bizRes.data?.name as string) ?? "MRP Pilot",
-    members, categories, units, suppliers, customers, locations, parts, stock, jobs,
+    businessName: str((bizRes.data as { name?: unknown } | null)?.name) || "MRP Pilot",
+    members, categories, units, suppliers, customers, locations, parts, stock, jobs, jobLines,
     movements,
     permissions,
-    allowNegative: settingsRow?.allow_negative ?? false,
-    defaultCategoryId: (settingsRow?.default_category_id as string | null) ?? categories[0]?.id ?? "",
-    defaultUnitId: (settingsRow?.default_unit_id as string | null) ?? units[0]?.id ?? "",
+    allowNegative: settingsRow?.allow_negative === true,
+    defaultCategoryId: str(settingsRow?.default_category_id) || categories[0]?.id || "",
+    defaultUnitId: str(settingsRow?.default_unit_id) || units[0]?.id || "",
   };
 }
 
@@ -233,12 +243,31 @@ export async function liveAddJob(
   if (error) throw error;
 }
 
+/** Create a managed-dropdown entry and return its real id (add-new in forms). */
+export async function liveAddListOption(
+  sb: SupabaseClient,
+  businessId: string,
+  table: "categories" | "units" | "suppliers" | "customers",
+  name: string,
+): Promise<string> {
+  const { data, error } = await sb.from(table)
+    .insert({ business_id: businessId, name }).select("id").single();
+  if (error) throw error;
+  return str((data as { id: string }).id);
+}
+
 /**
- * Write-through for changes made through the Settings screen (and any other
- * setState-driven edit): compare the previous AppState with the new one and
- * persist only what changed. Stock/movements are deliberately NOT handled
- * here — they only ever change via the movement RPC. Parts/jobs are also
- * not handled here — their add flows call liveAddPart/liveAddJob directly.
+ * Write-through for changes made through the screens: compare the previous
+ * AppState with the new one and persist only what changed. Stock/movements
+ * are deliberately NOT handled here — they only ever change via the
+ * movement RPC. New parts/jobs are also not handled here — their add flows
+ * call liveAddPart/liveAddJob directly (so opening stock uses the RPC).
+ * Edits to existing parts/jobs/locations, managed-list rename/merge/delete,
+ * member role/active, and job material lines ARE handled here.
+ *
+ * Order matters for merges: new list entries are inserted first, then
+ * part/job foreign keys are repointed, then renamed entries update, and
+ * only then are removed entries deleted (so FK constraints never bite).
  */
 export async function persistStateDiff(
   sb: SupabaseClient,
@@ -246,9 +275,11 @@ export async function persistStateDiff(
   prev: AppState,
   next: AppState,
 ): Promise<void> {
+  const must = (error: unknown) => { if (error) throw error; };
+
   if (prev.businessName !== next.businessName) {
     const { error } = await sb.from("businesses").update({ name: next.businessName }).eq("id", businessId);
-    if (error) throw error;
+    must(error);
   }
 
   const settingsChanged =
@@ -264,15 +295,16 @@ export async function persistStateDiff(
       default_category_id: next.defaultCategoryId || null,
       default_unit_id: next.defaultUnitId || null,
     }, { onConflict: "business_id" });
-    if (error) throw error;
+    must(error);
   }
 
   for (const m of next.members) {
     const old = prev.members.find((x) => x.id === m.id);
-    if (old && old.role !== m.role) {
-      const { error } = await sb.from("memberships").update({ role: m.role })
+    if (old && (old.role !== m.role || old.active !== m.active)) {
+      const { error } = await sb.from("memberships")
+        .update({ role: m.role, active: m.active })
         .eq("business_id", businessId).eq("user_id", m.id);
-      if (error) throw error;
+      must(error);
     }
   }
 
@@ -282,23 +314,119 @@ export async function persistStateDiff(
     { key: "suppliers", table: "suppliers" },
     { key: "customers", table: "customers" },
   ];
+  // 1) Insert brand-new list entries. Their local temp ids are replaced by
+  //    server ids on the refresh that follows; nothing may reference a temp
+  //    id in the same diff (form add-new goes through liveAddListOption).
   for (const { key, table } of listTables) {
     const prevIds = new Set(prev[key].map((o) => o.id));
     for (const o of next[key]) {
       if (!prevIds.has(o.id)) {
         const { error } = await sb.from(table).insert({ business_id: businessId, name: o.name });
-        if (error) throw error;
+        must(error);
       }
     }
   }
 
-  const prevLocIds = new Set(prev.locations.map((l) => l.id));
-  for (const l of next.locations) {
-    if (!prevLocIds.has(l.id)) {
-      const { error } = await sb.from("locations").insert({
-        business_id: businessId, code: l.code, name: l.name,
+  // 2) Part edits (includes FK repoints from a list merge).
+  for (const part of next.parts) {
+    const old = prev.parts.find((x) => x.id === part.id);
+    if (old && JSON.stringify(old) !== JSON.stringify(part)) {
+      const { error } = await sb.from("parts").update({
+        part_number: part.partNumber,
+        barcode: part.barcode || null,
+        description: part.description,
+        category_id: part.categoryId || null,
+        unit_id: part.unitId || null,
+        supplier_id: part.supplierId || null,
+        cost: part.cost,
+        reorder_point: part.reorderPoint,
+        lead_time_days: part.leadTimeDays,
+      }).eq("business_id", businessId).eq("id", part.id);
+      must(error);
+    }
+  }
+
+  // 3) Job edits (number/customer/note/status).
+  for (const job of next.jobs) {
+    const old = prev.jobs.find((x) => x.id === job.id);
+    if (old && JSON.stringify(old) !== JSON.stringify(job)) {
+      const { error } = await sb.from("jobs").update({
+        number: job.number,
+        customer_id: job.customerId || null,
+        status: job.status,
+        note: job.note,
+      }).eq("business_id", businessId).eq("id", job.id);
+      must(error);
+    }
+  }
+
+  // 4) Job material lines: insert new, update planned qty, delete removed.
+  const prevLineIds = new Set(prev.jobLines.map((l) => l.id));
+  for (const line of next.jobLines) {
+    const old = prev.jobLines.find((x) => x.id === line.id);
+    if (!old) {
+      const { error } = await sb.from("job_lines").insert({
+        business_id: businessId, job_id: line.jobId, part_id: line.partId,
+        qty_planned: line.qtyPlanned,
       });
-      if (error) throw error;
+      must(error);
+    } else if (old.qtyPlanned !== line.qtyPlanned) {
+      const { error } = await sb.from("job_lines")
+        .update({ qty_planned: line.qtyPlanned })
+        .eq("business_id", businessId).eq("id", line.id);
+      must(error);
+    }
+  }
+  for (const line of prev.jobLines) {
+    if (!next.jobLines.some((x) => x.id === line.id)) {
+      const { error } = await sb.from("job_lines").delete()
+        .eq("business_id", businessId).eq("id", line.id);
+      must(error);
+    }
+  }
+  void prevLineIds;
+
+  // 5) Locations: insert new, update code/name, delete removed. Deleting a
+  //    location that stock/movements still reference fails on FK — the
+  //    caller surfaces that and re-fetches server truth.
+  for (const loc of next.locations) {
+    const old = prev.locations.find((x) => x.id === loc.id);
+    if (!old) {
+      const { error } = await sb.from("locations").insert({
+        business_id: businessId, code: loc.code, name: loc.name,
+      });
+      must(error);
+    } else if (old.code !== loc.code || old.name !== loc.name) {
+      const { error } = await sb.from("locations")
+        .update({ code: loc.code, name: loc.name })
+        .eq("business_id", businessId).eq("id", loc.id);
+      must(error);
+    }
+  }
+  for (const loc of prev.locations) {
+    if (!next.locations.some((x) => x.id === loc.id)) {
+      const { error } = await sb.from("locations").delete()
+        .eq("business_id", businessId).eq("id", loc.id);
+      must(error);
+    }
+  }
+
+  // 6) List renames, then deletes (merge already repointed FKs in step 2/3).
+  for (const { key, table } of listTables) {
+    for (const o of next[key]) {
+      const old = prev[key].find((x) => x.id === o.id);
+      if (old && old.name !== o.name) {
+        const { error } = await sb.from(table).update({ name: o.name })
+          .eq("business_id", businessId).eq("id", o.id);
+        must(error);
+      }
+    }
+    for (const o of prev[key]) {
+      if (!next[key].some((x) => x.id === o.id)) {
+        const { error } = await sb.from(table).delete()
+          .eq("business_id", businessId).eq("id", o.id);
+        must(error);
+      }
     }
   }
 }

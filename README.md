@@ -17,6 +17,24 @@ Phones / tablets / desktop (PWA, installable)
        - Realtime pushes stock changes to every signed-in screen
 ```
 
+**Two views, one app** (mirrors the Material Inventory MRP space):
+- **Admin view** (desktop-first, owner/admin/parts): sidebar nav — Dashboard
+  (inventory value, low stock, parts short for open jobs, high-runners),
+  Parts master (search + category/supplier filters, add/edit with
+  unit/category/supplier dropdowns + add-new, part detail with stock by
+  location and printable QR bin label), Locations (setup + stock per
+  location), Move, Jobs (planned material, shortages, cost roll-up),
+  Reports (reorder, high-runners, value by category/location, job cost,
+  dead stock, activity by person, movement history, CSV), Settings control
+  panel (business/defaults, people & roles, permission matrix, managed
+  dropdown lists with rename/merge/delete, sticky save bar).
+- **Tech view** (phone-first): bottom nav with a big orange Scan button —
+  Find (big search/scan, location chips, Issue/Transfer/Return), Move
+  (few taps, qty stepper, searchable part picker), Jobs. Techs always land
+  here; owner/admin/parts switch with the Admin/Tech toggle in the header.
+  Techs default to issue/return only — tick **transfer** for the tech role
+  in Settings → Permission matrix if they should transfer between locations.
+
 **Demo mode:** with no Supabase env vars set, the app runs on seeded local
 data (browser localStorage), clearly labeled DEMO MODE, with the same
 movement rules simulated in `lib/store.ts`. That is how you click through it
@@ -49,6 +67,9 @@ Nothing below has been done for you — accounts, payment, and domain are yours.
 3. Wait for provisioning. Then **SQL Editor → New query**: paste all of
    `supabase/schema.sql`, Run. This creates tables, RLS, and the
    `apply_movement` RPC.
+   - Grants for the `authenticated` role are baked into `schema.sql`, so
+     fresh setups do not hit "permission denied for table memberships".
+     (Older projects: run `supabase/fix-grants.sql` once.)
    - Already ran `schema.sql` before 2026-12-11? Run `supabase/realtime.sql`
      once too — it adds the movements/parts/jobs/lists tables to the
      Realtime publication so other users' screens refresh live. (Fresh
@@ -206,7 +227,7 @@ movements with a reason — history is never rewritten.
 
 ```
 app/            layout, page, PWA manifest, global styles
-components/     App.tsx (PIN login, Home/Parts/Move/Jobs/Reports/Settings),
+components/     App.tsx (Admin view + Tech view, PIN/email login),
                 Scanner.tsx (ZXing live camera + photo fallback + manual)
 lib/            types.ts (roles/permissions), seed.ts (demo data),
                 store.ts (demo movement engine = RPC rules),
