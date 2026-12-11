@@ -11,6 +11,10 @@ import {
   liveVerifyPin, liveCreatePinUser, liveSetPin, liveClearPin, liveRemoveMember, liveSetJobStatus,
 } from "@/lib/live";
 import {
+  clearPinSession, decideRestore, INACTIVITY_WARN_MS, isExpired,
+  PIN_SESSION_KEY, parsePinSession, readPinSession, writePinSession,
+} from "@/lib/session";
+import {
   ALL_PERMISSIONS, AppState, DEFAULT_PERMISSIONS, Job, ListOption, Location,
   Member, MovementType, Part, Permission, Role,
 } from "@/lib/types";
@@ -35,6 +39,9 @@ const uid = (p: string) => `${p}-${Math.random().toString(36).slice(2, 9)}`;
 const money = (n: number) => `$${n.toLocaleString(undefined, { maximumFractionDigits: 0 })}`;
 const money2 = (n: number) => `$${(Number(n) || 0).toFixed(2)}`;
 const qtyFmt = (n: number) => (Number.isInteger(n) ? String(n) : String(Math.round(n * 1000) / 1000));
+const initialsOf = (name: string) =>
+  name.trim().split(/\s+/).slice(0, 2).map((w) => w[0]?.toUpperCase() ?? "").join("") || "?";
+const roleLabel = (role: Role) => role.charAt(0).toUpperCase() + role.slice(1);
 
 /** Plain shop language for movement types — buttons say what happens,
  *  history says what happened. Never "Submit issue" / "Record check_in". */
@@ -79,6 +86,16 @@ export default function App() {
   const [detailLocationId, setDetailLocationId] = useState<string | null>(null);
   const [detailJobId, setDetailJobId] = useState<string | null>(null);
   const [partFormOpen, setPartFormOpen] = useState(false);
+  const [lockMessage, setLockMessage] = useState("");
+  const [headerMenuOpen, setHeaderMenuOpen] = useState(false);
+  useEffect(() => {
+    if (!headerMenuOpen) return;
+    const close = (e: PointerEvent) => {
+      if (!(e.target as HTMLElement).closest(".header-menu-wrap")) setHeaderMenuOpen(false);
+    };
+    document.addEventListener("pointerdown", close);
+    return () => document.removeEventListener("pointerdown", close);
+  }, [headerMenuOpen]);
 
   // --- Live mode (Supabase env vars set): shared data via Supabase Auth.
   const [liveStatus, setLiveStatus] = useState<LiveStatus>("checking");
@@ -92,8 +109,45 @@ export default function App() {
     setToast(msg);
     window.setTimeout(() => setToast(""), 6000);
   }, []);
+  // --- PIN session persistence + inactivity lock (lib/session.ts).
+  // The actor (membership id only, never the PIN) and last-activity
+  // time persist on this device so a refresh stays signed in as the
+  // same PIN user instead of defaulting to the owner/device login.
+  // After 15 idle minutes the app locks to the PIN roster; the device
+  // email session stays signed in underneath.
+  const lastActivityRef = useRef(0);
+  const lockWarnedRef = useRef(false);
+  const userRef = useRef<Member | null>(null);
+  useEffect(() => { userRef.current = user; }, [user]);
+  const sessionScope = useCallback(
+    () => liveCtxRef.current?.businessId ?? "demo", []);
+  const persistActor = useCallback((member: Member) => {
+    const now = Date.now();
+    lastActivityRef.current = now;
+    lockWarnedRef.current = false;
+    writePinSession({ memberId: member.id, scope: sessionScope(), lastActivity: now });
+  }, [sessionScope]);
+  const lockToRoster = useCallback((message = "") => {
+    clearPinSession();
+    lastActivityRef.current = 0;
+    lockWarnedRef.current = false;
+    setLockMessage(message);
+    setUser(null);
+    setScanning(null);
+    setDetailPartId(null);
+    setDetailLocationId(null);
+    setDetailJobId(null);
+    setHeaderMenuOpen(false);
+  }, []);
+  const lockToRosterRef = useRef(lockToRoster);
+  useEffect(() => { lockToRosterRef.current = lockToRoster; }, [lockToRoster]);
+
   const safeSignOut = () => {
     try { void getSupabase()?.auth.signOut().catch(() => {}); } catch { /* ignore */ }
+    clearPinSession();
+    lastActivityRef.current = 0;
+    setLockMessage("");
+    setHeaderMenuOpen(false);
     liveCtxRef.current = null;
     setLiveCtx(null);
     setUser(null);
@@ -148,6 +202,7 @@ export default function App() {
     async function handleSession(sessionUserId: string | null, freshLogin = false) {
       if (!sessionUserId) {
         loadingFor = null;
+        clearPinSession();
         liveCtxRef.current = null;
         setLiveCtx(null);
         setUser(null);
@@ -174,15 +229,32 @@ export default function App() {
         liveCtxRef.current = ctx;
         setLiveCtx(ctx);
         setStateRaw(loaded);
-        // Shared-device model: a fresh email login enters as that person
-        // (they just proved the password). A restored session, or any
-        // later lock/switch, goes through the PIN roster — unless nobody
-        // has a PIN yet (bootstrap: owner must get in to set PINs up).
-        const anyPin = loaded.members.some((m) => m.active && m.hasPin);
-        if (freshLogin || !anyPin) {
-          setUser(authMember);
-          setScreen(authMember.role === "tech" ? "find" : "dashboard");
+        // Shared-device model: restore the persisted PIN actor when
+        // valid and inside the 15-minute activity window — refresh
+        // (or a fresh email login) must never silently upgrade a
+        // tech to the owner/device login. Expired/invalid stored
+        // actor -> PIN lock roster. Bootstrap straight in as the
+        // device login only while nobody has a PIN yet.
+        void freshLogin;
+        const decision = decideRestore({
+          stored: readPinSession(), members: loaded.members,
+          scope: ctx.businessId, live: true, authMember, now: Date.now(),
+        });
+        if (decision.kind === "actor") {
+          lastActivityRef.current = decision.session.lastActivity;
+          setLockMessage("");
+          setUser(decision.member);
+          setScreen(decision.member.role === "tech" ? "find" : "dashboard");
+        } else if (decision.kind === "bootstrap") {
+          persistActor(decision.member);
+          setLockMessage("");
+          setUser(decision.member);
+          setScreen(decision.member.role === "tech" ? "find" : "dashboard");
         } else {
+          clearPinSession();
+          setLockMessage(decision.reason === "inactivity"
+            ? "Locked after 15 minutes of inactivity — enter your PIN."
+            : "");
           setUser(null);
         }
         setLiveStatus("ready");
@@ -234,6 +306,7 @@ export default function App() {
       if (v === "admin" || v === "tech") setViewMode(v);
     } catch { /* ignore */ }
     if (isSupabaseConfigured) { setHydrated(true); return; }
+    let demoState = seedState();
     try {
       const raw = localStorage.getItem(LS_KEY);
       if (raw) {
@@ -241,7 +314,7 @@ export default function App() {
         const seed = seedState();
         const arr = <T,>(v: unknown, fallback: T[]): T[] => (Array.isArray(v) ? (v as T[]) : fallback);
         if (parsed && typeof parsed === "object") {
-          setStateRaw({
+          demoState = {
             ...seed,
             businessName: typeof parsed.businessName === "string" ? parsed.businessName : seed.businessName,
             members: arr(parsed.members, seed.members),
@@ -271,10 +344,27 @@ export default function App() {
             allowNegative: parsed.allowNegative === true,
             defaultCategoryId: typeof parsed.defaultCategoryId === "string" ? parsed.defaultCategoryId : seed.defaultCategoryId,
             defaultUnitId: typeof parsed.defaultUnitId === "string" ? parsed.defaultUnitId : seed.defaultUnitId,
-          });
+          };
+          setStateRaw(demoState);
         }
       }
     } catch { /* seed stands */ }
+    // Demo parity: refresh restores the PIN actor inside the activity
+    // window; expired/invalid falls to the lock roster.
+    const decision = decideRestore({
+      stored: readPinSession(), members: demoState.members, scope: "demo",
+      live: false, authMember: null, now: Date.now(),
+    });
+    if (decision.kind === "actor") {
+      lastActivityRef.current = decision.session.lastActivity;
+      setUser(decision.member);
+      setScreen(decision.member.role === "tech" ? "find" : "dashboard");
+    } else if (decision.kind === "lock" && decision.reason !== "none") {
+      clearPinSession();
+      if (decision.reason === "inactivity") {
+        setLockMessage("Locked after 15 minutes of inactivity — enter your PIN.");
+      }
+    }
     setHydrated(true);
   }, []);
   useEffect(() => {
@@ -288,13 +378,90 @@ export default function App() {
   useEffect(() => {
     if (!user) return;
     const fresh = state.members.find((m) => m.id === user.id);
-    if (!fresh || !fresh.active) { setUser(null); return; }
+    if (!fresh || !fresh.active) {
+      lockToRosterRef.current("Your user was deactivated — sign in with a PIN to continue.");
+      return;
+    }
     if (fresh.name !== user.name || fresh.role !== user.role || fresh.hasPin !== user.hasPin) {
       setUser(fresh);
       if (fresh.role === "tech" && user.role !== "tech") setScreen("find");
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [state.members]);
+
+  // Activity tracking + 15-minute inactivity lock. Any real interaction
+  // (tap, key, scroll) refreshes last-activity, throttled to one
+  // localStorage write per 5s. Checks run on an interval and whenever
+  // the tab regains focus/visibility, so a tablet left in a bay — or a
+  // tab hidden for 20 minutes — locks to the PIN roster. The device
+  // email session is untouched: unlocking is just a PIN.
+  useEffect(() => {
+    if (!user) return;
+    if (!lastActivityRef.current) lastActivityRef.current = Date.now();
+    let lastWrite = 0;
+    const touch = () => {
+      const now = Date.now();
+      lastActivityRef.current = now;
+      lockWarnedRef.current = false;
+      if (now - lastWrite >= 5000 && userRef.current) {
+        lastWrite = now;
+        writePinSession({
+          memberId: userRef.current.id,
+          scope: liveCtxRef.current?.businessId ?? "demo",
+          lastActivity: now,
+        });
+      }
+    };
+    const check = () => {
+      const now = Date.now();
+      const idle = now - lastActivityRef.current;
+      if (isExpired(lastActivityRef.current, now)) {
+        lockToRosterRef.current("Locked after 15 minutes of inactivity — enter your PIN.");
+      } else if (idle >= INACTIVITY_WARN_MS && !lockWarnedRef.current) {
+        lockWarnedRef.current = true;
+        say("Locking in about a minute — tap anywhere to stay signed in.");
+      }
+    };
+    const onVisible = () => { if (document.visibilityState === "visible") check(); };
+    const events: (keyof WindowEventMap)[] = ["pointerdown", "keydown", "touchstart", "scroll", "wheel"];
+    for (const e of events) window.addEventListener(e, touch, { passive: true, capture: true });
+    window.addEventListener("focus", check);
+    document.addEventListener("visibilitychange", onVisible);
+    const timer = window.setInterval(check, 30000);
+    check();
+    return () => {
+      for (const e of events) window.removeEventListener(e, touch, { capture: true });
+      window.removeEventListener("focus", check);
+      document.removeEventListener("visibilitychange", onVisible);
+      window.clearInterval(timer);
+    };
+  }, [user, say]);
+
+  // Cross-tab sync: locking (or signing the device out) in one tab
+  // locks the others; activity/actor changes in another tab are
+  // adopted so an active tab isn't locked by an idle one.
+  useEffect(() => {
+    const onStorage = (e: StorageEvent) => {
+      if (e.key !== PIN_SESSION_KEY) return;
+      const stored = parsePinSession(e.newValue);
+      if (!stored) {
+        if (userRef.current) lockToRosterRef.current("");
+        return;
+      }
+      lastActivityRef.current = Math.max(lastActivityRef.current, stored.lastActivity);
+      const current = userRef.current;
+      if (current && stored.memberId !== current.id) {
+        const member = stateRef.current.members.find(
+          (m) => m.id === stored.memberId && m.active);
+        if (member) {
+          setUser(member);
+          setScreen(member.role === "tech" ? "find" : "dashboard");
+        }
+      }
+    };
+    window.addEventListener("storage", onStorage);
+    return () => window.removeEventListener("storage", onStorage);
+  }, []);
 
   const can = useCallback(
     (p: Permission) => !!user && (state.permissions[user.role] ?? []).includes(p),
@@ -621,7 +788,10 @@ export default function App() {
         state={state}
         live={!!liveCtx}
         authMember={liveCtx?.member ?? null}
+        lockMessage={lockMessage}
         onLogin={(m) => {
+          persistActor(m);
+          setLockMessage("");
           setUser(m);
           setScreen(m.role === "tech" ? "find" : "dashboard");
           setDetailPartId(null);
@@ -649,26 +819,49 @@ export default function App() {
   return (
     <div className={`app ${effectiveView}`}>
       <header className="topbar">
-        <div className="brand">
-          <strong>{state.businessName}</strong>
+        <div className="header-main">
+          <span className="avatar" aria-hidden="true">{initialsOf(user.name)}</span>
+          <div className="header-user">
+            <strong className="header-user-name">{user.name}</strong>
+            <span className="header-user-sub">
+              {roleLabel(user.role)} · {state.businessName}
+            </span>
+          </div>
           {isSupabaseConfigured
-            ? <span className="badge live">LIVE — shared data</span>
-            : <span className="badge">DEMO MODE — local data only</span>}
+            ? <span className="badge live" title="LIVE — shared data">LIVE</span>
+            : <span className="badge" title="DEMO MODE — local data only">DEMO</span>}
         </div>
-        <div className="row top-actions">
+        <div className="header-actions">
           {user.role !== "tech" && (
             <div className="segmented" role="tablist" aria-label="View">
               <button className={effectiveView === "admin" ? "seg active" : "seg"} onClick={() => switchView("admin")}>Admin view</button>
               <button className={effectiveView === "tech" ? "seg active" : "seg"} onClick={() => switchView("tech")}>Tech view</button>
             </div>
           )}
-          <span className="muted user-chip">{user.name} · {user.role}</span>
-          <button className="btn ghost" onClick={() => { setUser(null); setDetailPartId(null); setDetailLocationId(null); setDetailJobId(null); }}>
-            Switch user / lock
+          <button className="btn header-switch" onClick={() => lockToRoster()}
+            title="Switch user / lock — next person enters their PIN">
+            <span aria-hidden="true">⇄</span>
+            <span className="hide-sm">Switch user / lock</span>
+            <span className="show-sm">Switch</span>
           </button>
           {liveCtx && (
-            <button className="btn ghost" title="Sign this device out of the business login"
-              onClick={safeSignOut}>Sign this device out</button>
+            <div className="header-menu-wrap">
+              <button className="btn header-menu-btn" aria-label="More options"
+                aria-haspopup="menu" aria-expanded={headerMenuOpen}
+                onClick={() => setHeaderMenuOpen((v) => !v)}>⋯</button>
+              {headerMenuOpen && (
+                <div className="header-menu" role="menu">
+                  <button className="header-menu-item" role="menuitem"
+                    onClick={() => { setHeaderMenuOpen(false); safeSignOut(); }}>
+                    Sign this device out
+                  </button>
+                  <p className="header-menu-note">
+                    Ends the business email login on this device. Everyone
+                    will need the owner/admin login again, then their PIN.
+                  </p>
+                </div>
+              )}
+            </div>
           )}
         </div>
       </header>
@@ -1869,8 +2062,12 @@ function Settings(props: Shared) {
             never reach the browser). Movements are stamped with the PIN
             actor and validated against their role in the database. The
             email login is the security boundary: anyone holding an unlocked
-            device session could bypass PINs via the API, so lock/switch
-            between users and sign the device out when it leaves the shop.
+            device session could bypass PINs via the API. The signed-in
+            PIN user stays signed in across refreshes on this device and
+            the app locks back to this PIN roster after 15 minutes of
+            inactivity (the device stays signed in underneath — unlocking
+            is just a PIN). Lock/switch between users and sign the device
+            out when it leaves the shop.
             Demo mode simulates PINs on-device with visible PINs — never use
             demo mode for real shop data.
           </p>
@@ -3250,10 +3447,11 @@ function EmailLogin() {
   );
 }
 
-function PinLogin({ state, live, authMember, onLogin, onVerifyPin, onSignOutDevice }: {
+function PinLogin({ state, live, authMember, lockMessage, onLogin, onVerifyPin, onSignOutDevice }: {
   state: AppState;
   live: boolean;
   authMember: Member | null;
+  lockMessage?: string;
   onLogin: (m: Member) => void;
   onVerifyPin?: (m: Member, pin: string) => Promise<{ ok: boolean; error?: string }>;
   onSignOutDevice?: () => void;
@@ -3303,6 +3501,7 @@ function PinLogin({ state, live, authMember, onLogin, onVerifyPin, onSignOutDevi
         ? <p className="badge live">LIVE — shared data · device signed in{authMember ? ` as ${authMember.name}` : ""}</p>
         : <p className="badge">DEMO MODE — local seeded data. PINs shown for click-through.</p>}
       <h2>Who&apos;s working?</h2>
+      {lockMessage && <p className="notice" role="status">{lockMessage}</p>}
       <div className="cards">
         {roster.map((m) => (
           <button key={m.id} className={picked?.id === m.id ? "card selected" : "card"}

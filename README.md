@@ -177,7 +177,7 @@ PIN user managed in the app:
 3. **Settings → People & PINs → Add a user**: name, role, 4–8 digit PIN.
    Repeat per tech. Also **set a PIN for yourself** (owner) so the lock
    screen protects admin access.
-4. Header → **Switch / lock** → "Who's working?" roster. Each person taps
+4. Header → **Switch user / lock** → "Who's working?" roster. Each person taps
    their name and enters their PIN. Techs land in the phone Tech view;
    admin/owner PINs land in Admin view. Every movement is stamped with
    the PIN actor and validated against their role in the database.
@@ -190,8 +190,8 @@ PIN user managed in the app:
    their PIN so reports keep their name.
 6. Each phone/tablet: open the URL → **Add to Home Screen** (installs
    the PWA), allow camera. Sign the device in once with the owner/admin
-   email; after that it's PIN switching only. **Sign out device** (header
-   / lock screen) ends the email session.
+   email; after that it's PIN switching only. **Sign this device out**
+   (header ⋯ menu / lock screen) ends the email session.
 
 PIN security model: PINs are bcrypt-hashed in `pin_credentials`, a table
 with no client privileges — hashes never reach the browser. Verification
@@ -199,6 +199,12 @@ is a security-definer RPC with lockout (5 wrong tries = 5-minute lock).
 A PIN is identity for audit + role gating on a shared device, not strong
 authentication: the owner email login is the security boundary, so lock/
 switch between users and sign devices out when they leave the shop.
+The signed-in PIN user persists across refreshes on that device (only
+the membership id + last-activity time are stored locally, never the
+PIN) and the app auto-locks to the PIN roster after 15 minutes of
+inactivity — the device email session stays signed in underneath, so
+unlocking is just a PIN. The current user's name and role are always
+shown in the sticky header, including on phones.
 
 ### 4. Load the shop's data
 - **Locations first**: create bins/shelves/trucks (code like `BIN-C1`),
@@ -245,7 +251,8 @@ movements with a reason — history is never rewritten.
 - [x] Anon key is safe in the browser *because* RLS enforces access;
       service-role key stays server-only and out of git (`.env.local` ignored)
 - [ ] Before charging anyone: business-structure / H-1B check with attorney
-- [ ] Session timeout + device revoke for shared tablets (see below)
+- [x] 15-minute inactivity auto-lock to the PIN roster (device session
+      stays signed in; PIN unlocks). Device revoke list still open.
 
 ## What's wired now (Dec 10, 2026)
 
@@ -292,16 +299,20 @@ movements with a reason — history is never rewritten.
   `set_job_status` RPC. Existing projects: run
   `supabase/migration-tech-close-jobs.sql` once (until then closing falls
   back to the device login and the app says so).
-- **Demo mode unchanged**: with no env vars, the app runs exactly as
-  before on seeded local data, labeled DEMO MODE, with PIN sign-in.
+- **PIN session persistence + inactivity lock**: refresh keeps the
+  current PIN user (never silently back to the owner/device login);
+  15 idle minutes locks to the roster with a plain message, warning at
+  ~14 minutes. Deactivated/removed actors lock on next load. Header
+  always shows the signed-in user's name + role (avatar initials,
+  business name, LIVE/DEMO badge, Switch, ⋯ menu for device sign-out).
+- **Demo mode**: with no env vars, the app runs on seeded local data,
+  labeled DEMO, with the same PIN persistence + inactivity lock.
 
 ## What's NOT done yet (honest list)
 
-- **Idle auto-lock**: PIN switching + manual Switch/lock exist; an
-  inactivity timer that auto-locks to the roster is not built yet.
 - CSV import screen with validation preview (format specified above).
 - Part photos. (Location/job/part QR labels and the all-locations print sheet are done.)
-- Idle auto-lock timer, device list/revoke.
+- Device list/revoke for shared tablets.
 - Offline scan queue (Phase 1.5 if bay Wi-Fi is weak).
 - Sentry error logging + uptime check; nightly export job.
 - (Done: last-active-owner guard is a database trigger.)

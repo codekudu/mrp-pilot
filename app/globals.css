@@ -17,22 +17,52 @@ h3 { font-size: 16px; margin: 14px 0 8px; }
 .app { min-height: 100dvh; display: flex; flex-direction: column; }
 
 /* ---------- header ---------- */
+/* Sticky on every view so the signed-in PIN user is always visible —
+   no confusion about whose name movements are recorded under. */
 .topbar {
   display: flex; justify-content: space-between; align-items: center; gap: 10px;
-  flex-wrap: wrap; padding: 10px 16px; background: #fff;
+  flex-wrap: wrap; padding: 8px 16px; background: #fff;
   border-bottom: 1px solid #e7e5e4; position: sticky; top: 0; z-index: 40;
 }
-.brand { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }
-.brand strong { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 46vw; }
+.header-main { display: flex; align-items: center; gap: 10px; min-width: 0; flex: 1 1 auto; }
+.avatar {
+  flex: 0 0 auto; width: 44px; height: 44px; border-radius: 999px;
+  display: inline-flex; align-items: center; justify-content: center;
+  background: #ea580c; color: #fff; font-weight: 800; font-size: 16px;
+}
+.header-user { display: flex; flex-direction: column; min-width: 0; line-height: 1.2; }
+.header-user-name {
+  font-size: 18px; font-weight: 800; white-space: nowrap;
+  overflow: hidden; text-overflow: ellipsis;
+}
+.header-user-sub {
+  font-size: 13px; color: #78716c; white-space: nowrap;
+  overflow: hidden; text-overflow: ellipsis;
+}
 .badge {
-  display: inline-block; padding: 2px 8px; border-radius: 999px;
-  background: #fef3c7; color: #92400e; font-size: 12px; font-weight: 600;
+  display: inline-block; padding: 2px 8px; border-radius: 999px; flex: 0 0 auto;
+  background: #fef3c7; color: #92400e; font-size: 12px; font-weight: 700;
 }
 .badge.live { background: #dcfce7; color: #166534; }
-.top-actions { margin: 0; }
-.user-chip { white-space: nowrap; }
+.header-actions { display: flex; align-items: center; gap: 8px; flex: 0 0 auto; }
+.header-switch { min-height: 44px; font-weight: 700; white-space: nowrap; }
+.header-menu-wrap { position: relative; }
+.header-menu-btn { min-width: 44px; min-height: 44px; font-size: 20px; line-height: 1; padding: 6px 10px; }
+.header-menu {
+  position: absolute; right: 0; top: calc(100% + 6px); z-index: 55;
+  width: min(280px, 86vw); background: #fff; border: 1px solid #e7e5e4;
+  border-radius: 14px; box-shadow: 0 12px 32px rgba(0,0,0,.18); padding: 8px;
+}
+.header-menu-item {
+  display: flex; width: 100%; text-align: left; border: 0; background: transparent;
+  font: inherit; font-size: 16px; font-weight: 600; cursor: pointer;
+  padding: 12px; border-radius: 10px; min-height: 48px; align-items: center;
+}
+.header-menu-item:hover, .header-menu-item:active { background: #fef2f2; color: #b91c1c; }
+.header-menu-note { margin: 2px 12px 8px; font-size: 13px; color: #78716c; }
+.show-sm { display: none; }
 .segmented { display: inline-flex; border: 1px solid #d6d3d1; border-radius: 999px; overflow: hidden; }
-.seg { border: 0; background: #fff; padding: 9px 16px; font-size: 14px; font-weight: 600; cursor: pointer; min-height: 40px; }
+.seg { border: 0; background: #fff; padding: 9px 16px; font-size: 14px; font-weight: 600; cursor: pointer; min-height: 44px; }
 .seg.active { background: #1c1917; color: #fff; }
 
 /* ---------- admin layout ---------- */
@@ -249,7 +279,7 @@ summary { cursor: pointer; font-weight: 600; padding: 8px 0; }
   .admin-layout { flex-direction: column; }
   .sidebar {
     width: auto; flex: none; border-right: 0; border-bottom: 1px solid #e7e5e4;
-    padding: 10px 12px; position: sticky; top: 57px; z-index: 35;
+    padding: 10px 12px; position: sticky; top: 110px; z-index: 35;
   }
   .side-nav { flex-direction: row; overflow-x: auto; padding-bottom: 2px; }
   .side-link { white-space: nowrap; min-height: 44px; padding: 10px 14px; }
@@ -257,10 +287,16 @@ summary { cursor: pointer; font-weight: 600; padding: 8px 0; }
   .sidebar .muted.small { display: none; }
   .content { padding: 14px; }
   .hide-sm { display: none; }
+  .show-sm { display: inline; }
   .table { min-width: 0; }
   .table th, .table td { padding: 8px; font-size: 13.5px; }
-  .user-chip { display: none; }
-  .brand strong { max-width: 38vw; }
+  /* Mobile header: row 1 = who is signed in + Switch + menu;
+     row 2 (admin/parts only) = full-width Admin|Tech toggle. */
+  .topbar { padding: 8px 12px; gap: 6px 8px; }
+  .header-actions { display: contents; }
+  .header-actions .segmented { order: 3; flex: 1 1 100%; display: flex; }
+  .header-actions .segmented .seg { flex: 1; }
+  .header-user-name { font-size: 17px; }
   .grid { grid-template-columns: 1fr; }
   .cards { grid-template-columns: repeat(auto-fit, minmax(132px, 1fr)); }
 }
