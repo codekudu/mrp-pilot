@@ -65,6 +65,11 @@ export function applyMovement(state: AppState, input: MovementInput): MovementRe
 
   const part = state.parts.find((p) => p.id === input.partId);
   if (!part) return { ok: false, error: "Part not found." };
+  // Archived parts are discontinued. The one movement still allowed is
+  // returning one that's still out on a job, so stock can come back.
+  if (part.archived && input.type !== "return") {
+    return { ok: false, error: `${part.partNumber} is archived — ask Admin/Parts to reactivate it before moving it.` };
+  }
   if (!(input.qty > 0)) return { ok: false, error: "Quantity must be greater than zero." };
 
   const from = input.fromLocationId ?? null;
@@ -144,4 +149,42 @@ export function newIdempotencyKey(): string {
   return typeof crypto !== "undefined" && "randomUUID" in crypto
     ? crypto.randomUUID()
     : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+}
+
+/** Why a part can or can't be permanently deleted. Delete is only for
+ *  mistakes (created in error, never used): any movement history or job
+ *  plan line keeps the part forever (archive instead), and stock on
+ *  hand must be counted/transferred out first. Mirrors delete_part RPC. */
+export interface PartDeleteGuard {
+  ok: boolean;
+  hasHistory: boolean;
+  plannedOnJobs: number;
+  stockQty: number;
+  reason: string;
+}
+export function partDeleteGuard(state: AppState, partId: string): PartDeleteGuard {
+  const hasHistory = state.movements.some((m) => m.partId === partId);
+  const plannedOnJobs = state.jobLines.filter((l) => l.partId === partId).length;
+  const stockQty = state.stock
+    .filter((s) => s.partId === partId)
+    .reduce((a, s) => a + Math.abs(s.qty), 0);
+  const reason = hasHistory
+    ? "Has movement history — archive instead"
+    : plannedOnJobs > 0
+      ? "Planned on a job — remove it from the job plan first, or archive instead"
+      : stockQty !== 0
+        ? "Still has stock on hand — count or transfer it out first, or archive instead"
+        : "";
+  return { ok: !reason, hasHistory, plannedOnJobs, stockQty, reason };
+}
+
+/** Demo-mode delete: removes the part and its zero-qty stock rows.
+ *  Caller must check partDeleteGuard first (live mode: delete_part RPC
+ *  re-checks server-side). */
+export function deletePartFromState(state: AppState, partId: string): AppState {
+  return {
+    ...state,
+    parts: state.parts.filter((p) => p.id !== partId),
+    stock: state.stock.filter((s) => s.partId !== partId),
+  };
 }

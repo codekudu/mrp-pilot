@@ -326,6 +326,23 @@ movements with a reason — history is never rewritten.
   duplicate numbers return the existing job. Existing projects: run
   `supabase/migration-tech-create-jobs.sql` once (until then creating
   falls back to the device login and the app says so).
+- **Archive / delete parts**: Admin Parts rows and the part-detail
+  overlay carry **Archive part** / **Reactivate part** / **Delete part**
+  (Add / edit parts permission). Archived = discontinued: hidden from
+  Find, move/job-planning pickers and reorder/high-runner/dead-stock
+  reports, scanning its code says it's archived (Admin/Parts can open
+  and reactivate; it never scan-to-adds a duplicate), while stock,
+  movement history and job costs keep working — and a part still out
+  on a job can still be returned. Parts list has a **Show archived**
+  toggle with an Archived badge. Delete is only for never-used
+  mistakes (no movements, not planned on any job, no stock on hand)
+  and is blocked with the reason otherwise ("Has movement history —
+  archive instead"); live mode validates the PIN actor in the
+  `set_part_archived` / `delete_part` RPCs and `apply_movement`
+  refuses other movements on archived parts. Existing projects: run
+  `supabase/migration-archive-delete-parts.sql` once (until then the
+  app still loads, and archive/delete fall back to the device login
+  or tell you to run it).
 - **Demo mode**: with no env vars, the app runs on seeded local data,
   labeled DEMO, with the same PIN persistence + inactivity lock.
 
@@ -358,6 +375,8 @@ supabase/       schema.sql (tables, RLS, apply_movement + PIN RPCs),
                 migration-return-requires-job.sql (one-time
                 return-loophole fix), migration-tech-create-jobs.sql
                 (one-time tech job-creation upgrade),
+                migration-archive-delete-parts.sql (one-time
+                archive/delete parts upgrade),
                 seed-example.sql (first
                 business + owner),
                 realtime.sql (one-time Realtime enable for pre-Dec-11

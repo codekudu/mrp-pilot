@@ -45,6 +45,10 @@ export interface Part {
   id: string; partNumber: string; barcode: string; description: string;
   categoryId: string; unitId: string; supplierId: string;
   cost: number; reorderPoint: number; leadTimeDays: number;
+  /** Archived = discontinued: hidden from Find/pickers/reorder, history
+   *  kept, reactivatable. Absent on pre-archive demo data = active. */
+  archived?: boolean;
+  archivedAt?: string | null;
 }
 export interface StockRow { partId: string; locationId: string; qty: number }
 export interface Job {

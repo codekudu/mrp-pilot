@@ -112,6 +112,20 @@ async function loadJobs(sb: SupabaseClient, businessId: string) {
     .eq("business_id", businessId).order("created_at", { ascending: false });
 }
 
+/** Parts with archived columns; falls back to the pre-migration column
+ *  set so the app keeps working until migration-archive-delete-parts.sql
+ *  runs (every part then reads as active). */
+async function loadParts(sb: SupabaseClient, businessId: string) {
+  const cols = "id, part_number, barcode, description, category_id, unit_id, supplier_id, cost, reorder_point, lead_time_days";
+  const res = await sb.from("parts").select(`${cols}, archived, archived_at`)
+    .eq("business_id", businessId).order("part_number");
+  if (!res.error) return res;
+  const msg = String((res.error as { message?: string }).message ?? "");
+  if (!/archived/.test(msg)) return res;
+  return sb.from("parts").select(cols)
+    .eq("business_id", businessId).order("part_number");
+}
+
 /** Fetch the whole business dataset and map it onto the demo's AppState. */
 export async function loadLiveState(
   sb: SupabaseClient,
@@ -126,7 +140,7 @@ export async function loadLiveState(
     sb.from("suppliers").select("id, name").eq("business_id", businessId).order("name"),
     sb.from("customers").select("id, name").eq("business_id", businessId).order("name"),
     sb.from("locations").select("id, code, name").eq("business_id", businessId).order("code"),
-    sb.from("parts").select("id, part_number, barcode, description, category_id, unit_id, supplier_id, cost, reorder_point, lead_time_days").eq("business_id", businessId).order("part_number"),
+    loadParts(sb, businessId),
     loadJobs(sb, businessId),
     sb.from("stock").select("part_id, location_id, qty").eq("business_id", businessId),
     loadMovements(sb, businessId),
@@ -173,6 +187,8 @@ export async function loadLiveState(
     cost: num(p.cost),
     reorderPoint: num(p.reorder_point),
     leadTimeDays: num(p.lead_time_days),
+    archived: p.archived === true,
+    archivedAt: (p.archived_at as string | null) ?? null,
   }));
   const jobs: Job[] = ((jobsRes.data as Record<string, unknown>[] | null) ?? []).map((j) => ({
     id: str(j.id),
@@ -492,10 +508,14 @@ export async function persistStateDiff(
     }
   }
 
-  // 2) Part edits (includes FK repoints from a list merge).
+  // 2) Part edits (includes FK repoints from a list merge). Archived is
+  //    NOT written here — set_part_archived RPC owns it (actor-validated),
+  //    and the column may not exist yet pre-migration. Deleted parts are
+  //    likewise removed only via delete_part, never by diff omission.
   for (const part of next.parts) {
     const old = prev.parts.find((x) => x.id === part.id);
-    if (old && JSON.stringify(old) !== JSON.stringify(part)) {
+    const strip = (x: Part) => ({ ...x, archived: undefined, archivedAt: undefined });
+    if (old && JSON.stringify(strip(old)) !== JSON.stringify(strip(part))) {
       const { error } = await sb.from("parts").update({
         part_number: part.partNumber,
         barcode: part.barcode || null,
@@ -687,6 +707,72 @@ export async function liveSetJobStatus(
   if (updError) {
     throw new Error(
       "Closing jobs as a tech needs a one-time database update: run supabase/migration-tech-close-jobs.sql in the Supabase SQL Editor, then try again.");
+  }
+  return "fallback";
+}
+
+// ==================================================== archive / delete parts
+// Archived = discontinued: hidden from Find/pickers/reorder, history and
+// job costs keep working, reactivatable. Delete is only for never-used
+// mistakes (no movements, no job plan lines, no stock on hand) — the
+// delete_part RPC re-checks all of that server-side. Both RPCs validate
+// the PIN actor's edit_parts permission, not just the device login.
+
+function archiveMigrationHint(e: unknown): Error {
+  return new Error(
+    "Archiving/deleting parts needs a one-time database update: run supabase/migration-archive-delete-parts.sql in the Supabase SQL Editor, then try again.");
+}
+function isMissingRpc(e: unknown): boolean {
+  const msg = String((e as { message?: string })?.message ?? "");
+  const code = String((e as { code?: string })?.code ?? "");
+  return code === "PGRST202" || /could not find the function/i.test(msg);
+}
+
+/** Archive or reactivate a part as the PIN actor. Pre-migration fallback:
+ *  direct update under the device login (RLS edit_parts) — works once the
+ *  archived column exists; before that, throws the migration hint.
+ *  Returns "rpc" | "fallback" so the UI can mention the migration. */
+export async function liveSetPartArchived(
+  sb: SupabaseClient, businessId: string, partId: string,
+  archived: boolean, actorMembershipId: string,
+): Promise<"rpc" | "fallback"> {
+  const { error } = await sb.rpc("set_part_archived", {
+    p_business_id: businessId, p_part_id: partId, p_archived: archived,
+    p_actor_membership_id: actorMembershipId,
+  });
+  if (!error) return "rpc";
+  if (!isMissingRpc(error)) throw error;
+  const { error: updError } = await sb.from("parts")
+    .update({ archived, archived_at: archived ? new Date().toISOString() : null })
+    .eq("business_id", businessId).eq("id", partId);
+  if (updError) throw archiveMigrationHint(updError);
+  return "fallback";
+}
+
+/** Permanently delete a never-used part as the PIN actor. The RPC blocks
+ *  parts with movement history, job plan lines, or stock on hand.
+ *  Pre-migration fallback: direct delete under the device login (stock
+ *  rows cascade; FK constraints still block history/planned parts), with
+ *  the client-side guard already checked by the caller. */
+export async function liveDeletePart(
+  sb: SupabaseClient, businessId: string, partId: string,
+  actorMembershipId: string,
+): Promise<"rpc" | "fallback"> {
+  const { error } = await sb.rpc("delete_part", {
+    p_business_id: businessId, p_part_id: partId,
+    p_actor_membership_id: actorMembershipId,
+  });
+  if (!error) return "rpc";
+  if (!isMissingRpc(error)) throw error;
+  const { error: delError } = await sb.from("parts").delete()
+    .eq("business_id", businessId).eq("id", partId);
+  if (delError) {
+    const msg = String((delError as { message?: string }).message ?? "");
+    if (/foreign key|violates/i.test(msg)) {
+      throw new Error(
+        "That part has movement history or is planned on a job, so it can't be deleted — archive it instead.");
+    }
+    throw archiveMigrationHint(delError);
   }
   return "fallback";
 }

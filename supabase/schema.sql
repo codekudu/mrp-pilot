@@ -98,6 +98,8 @@ create table if not exists public.parts (
   cost numeric(12,2) not null default 0,
   reorder_point numeric(12,3) not null default 0,
   lead_time_days int not null default 0,
+  archived boolean not null default false,  -- discontinued: hidden, history kept
+  archived_at timestamptz,
   created_at timestamptz not null default now(),
   unique (business_id, part_number),
   unique (business_id, barcode)  -- scan-to-add can never create a duplicate
@@ -483,6 +485,7 @@ declare
   v_actor public.memberships;
   v_job public.jobs;
   v_outstanding numeric;
+  v_part public.parts;
 begin
   -- The device session must belong to the business (security boundary).
   if not public.is_member(p_business_id) then
@@ -522,6 +525,19 @@ begin
     select * into v_existing from public.movements
     where business_id = p_business_id and idempotency_key = p_idempotency_key;
     if found then return v_existing; end if;
+  end if;
+
+  -- The part must exist in this business. Archived (discontinued)
+  -- parts can't move — except a return of one still out on a job, so
+  -- stock issued before archiving can always come back.
+  select * into v_part from public.parts
+  where id = p_part_id and business_id = p_business_id;
+  if not found then
+    raise exception 'Part not found.';
+  end if;
+  if v_part.archived and p_type <> 'return' then
+    raise exception '% is archived — ask Admin/Parts to reactivate it before moving it.',
+      v_part.part_number;
   end if;
 
   if p_type = 'issue' and p_job_id is null then
@@ -765,6 +781,98 @@ begin
 end $$;
 
 
+-- ================================================= archive / delete parts
+-- Archive = discontinued: hidden from Find/pickers/reorder, stock and
+-- history kept, reactivatable. Delete is only for never-used mistakes:
+-- no movement history, not planned on any job, no stock on hand.
+-- Both validate the PIN actor's edit_parts permission server-side.
+create or replace function public.set_part_archived(
+  p_business_id uuid,
+  p_part_id uuid,
+  p_archived boolean,
+  p_actor_membership_id uuid
+) returns boolean
+language plpgsql security definer set search_path = public as $$
+declare
+  v_actor public.memberships;
+  v_part public.parts;
+begin
+  if not public.is_member(p_business_id) then
+    raise exception 'Not a member of this business.';
+  end if;
+  select * into v_actor from public.memberships
+  where id = p_actor_membership_id and business_id = p_business_id;
+  if not found or not v_actor.active then
+    raise exception 'That user is not active in this business. Switch user and try again.';
+  end if;
+  if not public.actor_has_permission(p_business_id, v_actor.id, 'edit_parts') then
+    raise exception '% (%) cannot archive or reactivate parts. An admin can allow "Add / edit parts" in Settings → Permission matrix.',
+      v_actor.display_name, v_actor.role;
+  end if;
+  select * into v_part from public.parts
+  where id = p_part_id and business_id = p_business_id
+  for update;
+  if not found then
+    raise exception 'Part not found.';
+  end if;
+  update public.parts set
+    archived = coalesce(p_archived, false),
+    archived_at = case when coalesce(p_archived, false) then now() else null end
+  where id = p_part_id;
+  return coalesce(p_archived, false);
+end $$;
+
+create or replace function public.delete_part(
+  p_business_id uuid,
+  p_part_id uuid,
+  p_actor_membership_id uuid
+) returns text
+language plpgsql security definer set search_path = public as $$
+declare
+  v_actor public.memberships;
+  v_part public.parts;
+begin
+  if not public.is_member(p_business_id) then
+    raise exception 'Not a member of this business.';
+  end if;
+  select * into v_actor from public.memberships
+  where id = p_actor_membership_id and business_id = p_business_id;
+  if not found or not v_actor.active then
+    raise exception 'That user is not active in this business. Switch user and try again.';
+  end if;
+  if not public.actor_has_permission(p_business_id, v_actor.id, 'edit_parts') then
+    raise exception '% (%) cannot delete parts. An admin can allow "Add / edit parts" in Settings → Permission matrix.',
+      v_actor.display_name, v_actor.role;
+  end if;
+  -- Lock the part row so a movement/plan landing at the same moment
+  -- serializes against the checks below.
+  select * into v_part from public.parts
+  where id = p_part_id and business_id = p_business_id
+  for update;
+  if not found then
+    raise exception 'Part not found.';
+  end if;
+  if exists (select 1 from public.movements
+             where business_id = p_business_id and part_id = p_part_id) then
+    raise exception '% has movement history, so it can''t be deleted — archive it instead.',
+      v_part.part_number;
+  end if;
+  if exists (select 1 from public.job_lines
+             where business_id = p_business_id and part_id = p_part_id) then
+    raise exception '% is planned on a job, so it can''t be deleted — remove it from the job plan first, or archive it instead.',
+      v_part.part_number;
+  end if;
+  if exists (select 1 from public.stock
+             where business_id = p_business_id and part_id = p_part_id and qty <> 0) then
+    raise exception '% still has stock on hand, so it can''t be deleted — count or transfer it out first, or archive it instead.',
+      v_part.part_number;
+  end if;
+  delete from public.stock
+  where business_id = p_business_id and part_id = p_part_id;
+  delete from public.parts where id = p_part_id;
+  return 'deleted';
+end $$;
+
 -- ==================================================================== RLS
 alter table public.businesses  enable row level security;
 alter table public.memberships enable row level security;
@@ -901,3 +1009,5 @@ grant execute on function public.remove_member(uuid, uuid) to authenticated;
 grant execute on function public.apply_movement(uuid, text, uuid, numeric, uuid, uuid, uuid, text, text, uuid) to authenticated;
 grant execute on function public.set_job_status(uuid, uuid, text, uuid) to authenticated;
 grant execute on function public.create_job(uuid, text, uuid, text, text, uuid) to authenticated;
+grant execute on function public.set_part_archived(uuid, uuid, boolean, uuid) to authenticated;
+grant execute on function public.delete_part(uuid, uuid, uuid) to authenticated;

@@ -2,13 +2,14 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Scanner from "./Scanner";
 import { seedState } from "@/lib/seed";
-import { applyMovement, newIdempotencyKey, onHand, outstandingOnJob, outstandingQty } from "@/lib/store";
+import { applyMovement, deletePartFromState, newIdempotencyKey, onHand, outstandingOnJob, outstandingQty, partDeleteGuard } from "@/lib/store";
 import { jobPayload, locationPayload, parseScannedCode, partPayload, unroutableMessage } from "@/lib/scan";
 import { getSupabase, isSupabaseConfigured, subscribeBusiness, applyMovementRpc, supabaseConfigError } from "@/lib/supabase";
 import {
   friendlyError, liveCreateJob, liveAddListOption, liveAddPart, loadLiveState,
   loadMyMembership, persistStateDiff, LiveContext,
   liveVerifyPin, liveCreatePinUser, liveSetPin, liveClearPin, liveRemoveMember, liveSetJobStatus,
+  liveSetPartArchived, liveDeletePart,
 } from "@/lib/live";
 import {
   clearPinSession, decideRestore, INACTIVITY_WARN_MS, isExpired,
@@ -535,6 +536,10 @@ export default function App() {
     if (!user) return false;
     const part = state.parts.find((p) => p.id === movePartId);
     if (!part) { say("Choose or scan a part first."); return false; }
+    if (part.archived && moveType !== "return") {
+      say(`${part.partNumber} is archived — ask Admin/Parts to reactivate it before moving it.`);
+      return false;
+    }
     if (!(moveQty > 0)) { say("Quantity must be greater than zero."); return false; }
     if (moveType === "issue" && !moveJobId) { say("Pick the job this part is for."); return false; }
     if (moveType === "return") {
@@ -620,6 +625,15 @@ export default function App() {
       setDetailPartId(null); setDetailLocationId(null);
       setDetailJobId(scanned.job.id);
       say(`Job ${scanned.job.number}${scanned.job.status === "done" ? " (finished)" : ""}.`);
+    } else if (scanned.kind === "part" && scanned.part.archived) {
+      // Archived code must never fall through to scan-to-add (duplicate).
+      if ((s.permissions[user?.role ?? "tech"] ?? []).includes("edit_parts")) {
+        setDetailLocationId(null); setDetailJobId(null);
+        setDetailPartId(scanned.part.id);
+        say(`${scanned.part.partNumber} is archived — reactivate it from the part screen if you need it again.`);
+      } else {
+        say(`${scanned.part.partNumber} is archived — ask Admin/Parts to reactivate it if you need it.`);
+      }
     } else if (scanned.kind === "part") {
       setDetailLocationId(null); setDetailJobId(null);
       setDetailPartId(scanned.part.id);
@@ -784,6 +798,64 @@ export default function App() {
     return { job, created: true, fallback: false };
   }, [applyState, user]);
 
+  /**
+   * Archive / reactivate / delete a part (edit_parts only — UI gates,
+   * RPC re-validates the PIN actor). Archive hides a discontinued part
+   * from Find/pickers/reorder while history keeps working; delete is
+   * only for never-used mistakes and is guarded client + server side.
+   */
+  const setPartArchived = useCallback(async (part: Part, archived: boolean) => {
+    if (!user) return;
+    const ctx = liveCtxRef.current;
+    const sb = getSupabase();
+    if (ctx && sb) {
+      try {
+        const how = await liveSetPartArchived(sb, ctx.businessId, part.id, archived, user.id);
+        await refreshLiveRef.current();
+        say((archived
+          ? `${part.partNumber} archived — hidden from Find and pickers, history kept. Reactivate it from Parts → Show archived.`
+          : `${part.partNumber} reactivated — it's back in Find and the pickers.`)
+          + (how === "fallback"
+            ? " Run supabase/migration-archive-delete-parts.sql so this is checked against the PIN user."
+            : ""));
+      } catch (e) { say(friendlyError(e)); }
+      return;
+    }
+    applyState({
+      ...stateRef.current,
+      parts: stateRef.current.parts.map((x) => x.id === part.id
+        ? { ...x, archived, archivedAt: archived ? new Date().toISOString() : null }
+        : x),
+    });
+    say(archived
+      ? `${part.partNumber} archived — hidden from Find and pickers, history kept.`
+      : `${part.partNumber} reactivated.`);
+  }, [applyState, say, user]);
+
+  const deletePart = useCallback(async (part: Part): Promise<boolean> => {
+    if (!user) return false;
+    const guard = partDeleteGuard(stateRef.current, part.id);
+    if (!guard.ok) { say(`${part.partNumber} can't be deleted: ${guard.reason}.`); return false; }
+    const ctx = liveCtxRef.current;
+    const sb = getSupabase();
+    if (ctx && sb) {
+      try {
+        const how = await liveDeletePart(sb, ctx.businessId, part.id, user.id);
+        setDetailPartId(null);
+        await refreshLiveRef.current();
+        say(`Part ${part.partNumber} deleted permanently.`
+          + (how === "fallback"
+            ? " Run supabase/migration-archive-delete-parts.sql so this is checked against the PIN user."
+            : ""));
+        return true;
+      } catch (e) { say(friendlyError(e)); return false; }
+    }
+    setDetailPartId(null);
+    applyState(deletePartFromState(stateRef.current, part.id));
+    say(`Part ${part.partNumber} deleted permanently.`);
+    return true;
+  }, [applyState, say, user]);
+
   /** Offer scan-to-create for a job code that doesn't exist yet. */
   const requestCreateJob = useCallback((number: string, onCreated?: (job: Job) => void) => {
     setPendingJobCreate({ number, onCreated });
@@ -809,7 +881,7 @@ export default function App() {
   }, [applyState]);
 
   const lowStock = useMemo(
-    () => state.parts.filter((p) => onHand(state, p.id) <= p.reorderPoint),
+    () => state.parts.filter((p) => !p.archived && onHand(state, p.id) <= p.reorderPoint),
     [state],
   );
   const inventoryValue = useMemo(
@@ -843,7 +915,7 @@ export default function App() {
     }
     return [...byPart.entries()]
       .map(([partId, qty]) => ({ part: state.parts.find((p) => p.id === partId), qty }))
-      .filter((x): x is { part: Part; qty: number } => !!x.part)
+      .filter((x): x is { part: Part; qty: number } => !!x.part && !x.part.archived)
       .sort((a, b) => b.qty - a.qty)
       .slice(0, 8);
   }, [state]);
@@ -936,7 +1008,7 @@ export default function App() {
 
   const shared = {
     state, user, can, nameOf, locCode, say, applyState, openContextScanner, registerScanTarget, setJobStatus,
-    createJob, requestCreateJob, handleJobsScan,
+    createJob, requestCreateJob, handleJobsScan, setPartArchived, deletePart,
     startMove, setDetailPartId, setDetailLocationId, setDetailJobId, lowStock, inventoryValue, shortages, highRunners,
     live: !!liveCtx, liveCtx, refreshLive, resolveListOption, stateRef,
   };
@@ -1072,6 +1144,8 @@ type Shared = {
   requestCreateJob: (number: string, onCreated?: (job: Job) => void) => void;
   /** Jobs-screen scan routing (bare unknown code = job-code create offer). */
   handleJobsScan: (code: string) => void;
+  setPartArchived: (part: Part, archived: boolean) => Promise<void>;
+  deletePart: (part: Part) => Promise<boolean>;
   startMove: (type: MovementType, partId?: string, from?: string, jobId?: string, to?: string) => void;
   setDetailPartId: (id: string | null) => void;
   setDetailLocationId: (id: string | null) => void;
@@ -1179,7 +1253,7 @@ function Dashboard(props: Shared & { setScreen: (s: Screen) => void; setPartForm
       </div>
       <div className="cards">
         <button className="card stat" onClick={() => props.setScreen("parts")}>
-          <h3>{state.parts.length}</h3><p>Parts in system</p>
+          <h3>{state.parts.filter((p) => !p.archived).length}</h3><p>Parts in system</p>
         </button>
         <button className={`card stat ${lowStock.length ? "warn" : ""}`} onClick={() => props.setScreen("reports")}>
           <h3>{lowStock.length}</h3><p>At / below reorder point</p>
@@ -1259,6 +1333,88 @@ function Dashboard(props: Shared & { setScreen: (s: Screen) => void; setPartForm
   );
 }
 
+/**
+ * Archive / reactivate / delete actions for a part (edit_parts only),
+ * used in the Admin Parts rows and the part-detail overlay. Confirms
+ * are bottom sheets in plain shop language — delete spells out that
+ * it's permanent; when delete is blocked the reason shows instead
+ * ("Has movement history — archive instead").
+ */
+function PartArchiveDeleteActions(props: Shared & { part: Part; compact?: boolean }) {
+  const { state, part } = props;
+  const [confirm, setConfirm] = useState<null | "archive" | "delete">(null);
+  const [busy, setBusy] = useState(false);
+  if (!props.can("edit_parts")) return null;
+  const guard = partDeleteGuard(state, part.id);
+  const btn = props.compact ? "btn small" : "btn";
+  const run = (fn: () => Promise<unknown>) => {
+    setBusy(true);
+    void fn().finally(() => { setBusy(false); setConfirm(null); });
+  };
+  return (
+    <span className="row tight wrap" onClick={(e) => e.stopPropagation()}>
+      {part.archived ? (
+        <button className={`${btn} primary`} disabled={busy}
+          onClick={() => run(() => props.setPartArchived(part, false))}>
+          Reactivate part
+        </button>
+      ) : (
+        <button className={btn} disabled={busy} onClick={() => setConfirm("archive")}>
+          Archive part
+        </button>
+      )}
+      <button className={`${btn} ghost danger`} disabled={!guard.ok || busy}
+        title={guard.ok ? `Delete ${part.partNumber} permanently` : guard.reason}
+        aria-label={guard.ok ? `Delete part ${part.partNumber}` : `Delete part ${part.partNumber} unavailable: ${guard.reason}`}
+        onClick={() => setConfirm("delete")}>
+        Delete part
+      </button>
+      {!guard.ok && !props.compact && (
+        <span className="muted small">{guard.reason}.</span>
+      )}
+      {confirm && (
+        <div className="menu-backdrop" role="presentation" onClick={() => setConfirm(null)}>
+          <div className="menu-sheet" role="dialog" aria-modal="true"
+            aria-label={confirm === "archive" ? `Archive part ${part.partNumber}` : `Delete part ${part.partNumber}`}
+            onClick={(e) => e.stopPropagation()}>
+            <p className="menu-sheet-title">
+              {confirm === "archive" ? `Archive ${part.partNumber}?` : `Delete ${part.partNumber} permanently?`}
+            </p>
+            <p className="menu-sheet-note">
+              {confirm === "archive" ? (
+                <>
+                  {part.partNumber} — {part.description} will be hidden from Find,
+                  the part pickers and reorder lists, and scanning it will say
+                  it&apos;s archived. Stock, movement history and job costs stay
+                  exactly as they are, and a part still out on a job can still be
+                  returned. You can reactivate it any time from Parts → Show archived.
+                </>
+              ) : (
+                <>
+                  {part.partNumber} — {part.description} has never been used
+                  (no movements, not planned on any job, no stock on hand), so it
+                  can be removed for good. This cannot be undone. If you might
+                  need it again, archive it instead.
+                </>
+              )}
+            </p>
+            <button className={`menu-sheet-item${confirm === "delete" ? " danger" : ""}`} disabled={busy}
+              onClick={() => run(() => confirm === "archive"
+                ? props.setPartArchived(part, true)
+                : props.deletePart(part))}>
+              {busy ? "Working…"
+                : confirm === "archive" ? `Archive ${part.partNumber}` : `Delete ${part.partNumber} permanently`}
+            </button>
+            <button className="menu-sheet-item" disabled={busy} onClick={() => setConfirm(null)}>
+              Cancel
+            </button>
+          </div>
+        </div>
+      )}
+    </span>
+  );
+}
+
 function PartsAdmin(props: Shared & {
   partFormOpen: boolean; setPartFormOpen: (b: boolean) => void;
   scanSeed: { partNumber: string; barcode: string } | null; clearScanSeed: () => void;
@@ -1268,7 +1424,10 @@ function PartsAdmin(props: Shared & {
   const [categoryFilter, setCategoryFilter] = useState("");
   const [supplierFilter, setSupplierFilter] = useState("");
   const [onlyLow, setOnlyLow] = useState(false);
+  const [showArchived, setShowArchived] = useState(false);
+  const archivedCount = state.parts.filter((p) => p.archived).length;
   const rows = state.parts
+    .filter((p) => showArchived || !p.archived)
     .filter((p) => !categoryFilter || p.categoryId === categoryFilter)
     .filter((p) => !supplierFilter || p.supplierId === supplierFilter)
     .filter((p) => !onlyLow || onHand(state, p.id) <= p.reorderPoint)
@@ -1310,8 +1469,17 @@ function PartsAdmin(props: Shared & {
         <label className="check inline">
           <input type="checkbox" checked={onlyLow} onChange={(e) => setOnlyLow(e.target.checked)} /> Low only
         </label>
+        <label className="check inline">
+          <input type="checkbox" checked={showArchived} onChange={(e) => setShowArchived(e.target.checked)} />
+          {" "}Show archived{archivedCount ? ` (${archivedCount})` : ""}
+        </label>
       </div>
-      <p className="muted">{rows.length} of {state.parts.length} parts. Tap a part for stock by location, label and edit.</p>
+      <p className="muted">
+        {rows.length} of {state.parts.length} parts
+        {archivedCount > 0 && !showArchived ? ` (${archivedCount} archived hidden)` : ""}.
+        Tap a part for stock by location, label and edit.
+        {can("edit_parts") ? " Archive a discontinued part to hide it everywhere without losing its history; delete is only for parts created by mistake and never used." : ""}
+      </p>
 
       <div className="table-wrap">
         <table className="table">
@@ -1320,6 +1488,7 @@ function PartsAdmin(props: Shared & {
               <th>Part</th><th>Description</th><th className="hide-sm">Category</th>
               <th className="hide-sm">Supplier</th><th>Where</th><th>On hand</th>
               {can("see_costs") && <th className="hide-sm">Cost</th>}
+              {can("edit_parts") && <th>Archive / delete</th>}
             </tr>
           </thead>
           <tbody>
@@ -1328,7 +1497,11 @@ function PartsAdmin(props: Shared & {
               const places = state.stock.filter((s) => s.partId === p.id && s.qty !== 0);
               return (
                 <tr key={p.id} className="clickable" onClick={() => props.setDetailPartId(p.id)}>
-                  <td><strong>{p.partNumber}</strong>{p.barcode && <><br /><span className="muted small">{p.barcode}</span></>}</td>
+                  <td>
+                    <strong>{p.partNumber}</strong>
+                    {p.archived && <> <span className="chip archived-chip">Archived</span></>}
+                    {p.barcode && <><br /><span className="muted small">{p.barcode}</span></>}
+                  </td>
                   <td>{p.description}</td>
                   <td className="hide-sm">{props.nameOf(state.categories, p.categoryId)}</td>
                   <td className="hide-sm">{props.nameOf(state.suppliers, p.supplierId)}</td>
@@ -1339,10 +1512,13 @@ function PartsAdmin(props: Shared & {
                     <strong>{qtyFmt(have)}</strong> {props.nameOf(state.units, p.unitId)}
                   </td>
                   {can("see_costs") && <td className="hide-sm">{money2(p.cost)}</td>}
+                  {can("edit_parts") && (
+                    <td><PartArchiveDeleteActions {...props} part={p} compact /></td>
+                  )}
                 </tr>
               );
             })}
-            {rows.length === 0 && <tr><td colSpan={7} className="muted">No parts match. Clear the filters or add the part.</td></tr>}
+            {rows.length === 0 && <tr><td colSpan={8} className="muted">No parts match. Clear the filters{archivedCount > 0 && !showArchived ? ", tick Show archived," : ""} or add the part.</td></tr>}
           </tbody>
         </table>
       </div>
@@ -1400,12 +1576,12 @@ function PartForm(props: Shared & {
   // fills the barcode field; a location label (LOC:) sets the starting
   // location on a new part; a job label doesn't belong here.
   const { registerScanTarget } = props;
-  const partFormCtxRef = useRef({ state: props.state, say: props.say, editing: !!editing });
-  partFormCtxRef.current = { state: props.state, say: props.say, editing: !!editing };
+  const partFormCtxRef = useRef({ state: props.state, say: props.say, editing: !!editing, editingId: editing?.id ?? "" });
+  partFormCtxRef.current = { state: props.state, say: props.say, editing: !!editing, editingId: editing?.id ?? "" };
   useEffect(() => registerScanTarget({
     title: "Scan supplier barcode (or a location label)",
     onCode: (code) => {
-      const { state: s, say, editing: isEditing } = partFormCtxRef.current;
+      const { state: s, say, editing: isEditing, editingId } = partFormCtxRef.current;
       const scanned = parseScannedCode(s, code);
       if (scanned.kind === "location") {
         if (isEditing) { say("That's a location label — this form needs the part's supplier barcode."); return; }
@@ -1414,6 +1590,10 @@ function PartForm(props: Shared & {
         return;
       }
       if (scanned.kind === "job") { say("That's a job label — this form needs the part's supplier barcode."); return; }
+      if (scanned.kind === "part" && scanned.part.archived && scanned.part.id !== editingId) {
+        say(`${scanned.part.partNumber} already exists but is archived — reactivate it from Parts → Show archived instead of creating a duplicate.`);
+        return;
+      }
       const problem = unroutableMessage(scanned);
       if (problem && scanned.kind !== "missing") { say(problem); return; }
       // Part label (PART:...) or bare supplier barcode: store the bare value.
@@ -1429,11 +1609,21 @@ function PartForm(props: Shared & {
   async function save() {
     if (!form.partNumber.trim()) { say("Part number is required."); return; }
     const s = props.stateRef.current;
-    if (s.parts.some((p) => p.id !== editing?.id && p.partNumber.toLowerCase() === form.partNumber.trim().toLowerCase())) {
-      say("That part number already exists."); return;
+    const dupNumber = s.parts.find((p) => p.id !== editing?.id && p.partNumber.toLowerCase() === form.partNumber.trim().toLowerCase());
+    if (dupNumber) {
+      say(dupNumber.archived
+        ? `${dupNumber.partNumber} already exists but is archived — reactivate it from Parts → Show archived instead of creating a duplicate.`
+        : "That part number already exists.");
+      return;
     }
-    if (form.barcode.trim() && s.parts.some((p) => p.id !== editing?.id && p.barcode === form.barcode.trim())) {
-      say("That barcode already belongs to another part."); return;
+    const dupBarcode = form.barcode.trim()
+      ? s.parts.find((p) => p.id !== editing?.id && p.barcode === form.barcode.trim())
+      : undefined;
+    if (dupBarcode) {
+      say(dupBarcode.archived
+        ? `That barcode belongs to ${dupBarcode.partNumber}, which is archived — reactivate it from Parts → Show archived instead of creating a duplicate.`
+        : "That barcode already belongs to another part.");
+      return;
     }
     setBusy(true);
     try {
@@ -1658,12 +1848,12 @@ function LocationsAdmin(props: Shared) {
                           <span>
                             <button className="linklike" onClick={() => props.setDetailPartId(part.id)}>
                               <strong>{part.partNumber}</strong>
-                            </button> {part.description}
+                            </button>{part.archived && <> <span className="chip archived-chip">Archived</span></>} {part.description}
                           </span>
                           <span className="row tight">
                             <strong>{qtyFmt(s.qty)}</strong>
-                            {can("issue") && <button className="btn small" onClick={() => props.startMove("issue", part.id, loc.id)}>Issue to job</button>}
-                            {can("transfer") && <button className="btn small" onClick={() => props.startMove("transfer", part.id, loc.id)}>Transfer part</button>}
+                            {can("issue") && !part.archived && <button className="btn small" onClick={() => props.startMove("issue", part.id, loc.id)}>Issue to job</button>}
+                            {can("transfer") && !part.archived && <button className="btn small" onClick={() => props.startMove("transfer", part.id, loc.id)}>Transfer part</button>}
                           </span>
                         </li>
                       );
@@ -1755,13 +1945,13 @@ function JobCard(props: Shared & { job: Job }) {
                 const have = part ? onHand(state, part.id) : 0;
                 return (
                   <tr key={line.id}>
-                    <td><strong>{part?.partNumber}</strong> <span className="muted">{part?.description}</span></td>
+                    <td><strong>{part?.partNumber}</strong>{part?.archived && <> <span className="chip archived-chip">Archived</span></>} <span className="muted">{part?.description}</span></td>
                     <td>{qtyFmt(line.qtyPlanned)}</td>
                     <td>{qtyFmt(issued)}</td>
                     <td className={still > have ? "low" : ""}>{qtyFmt(still)}{still > have ? ` (short ${qtyFmt(still - have)})` : ""}</td>
                     <td>{qtyFmt(have)}</td>
                     <td className="row tight">
-                      {can("issue") && job.status === "open" && part && (
+                      {can("issue") && job.status === "open" && part && !part.archived && (
                         <button className="btn small" onClick={() => props.startMove("issue", part.id, "", job.id)}>Issue to job</button>
                       )}
                       {can("edit_jobs") && (
@@ -2007,7 +2197,7 @@ function Reports(props: Shared) {
     const since = Date.now() - 90 * 24 * 3600 * 1000;
     const moved = new Set(state.movements
       .filter((m) => new Date(m.createdAt).getTime() >= since).map((m) => m.partId));
-    return state.parts.filter((p) => onHand(state, p.id) > 0 && !moved.has(p.id));
+    return state.parts.filter((p) => !p.archived && onHand(state, p.id) > 0 && !moved.has(p.id));
   }, [state]);
 
   return (
@@ -2735,9 +2925,10 @@ function TechFind(props: Shared) {
   const { state, can } = props;
   const [search, setSearch] = useState("");
   const q = search.trim().toLowerCase();
+  const activeParts = state.parts.filter((p) => !p.archived);
   const results = (q
-    ? state.parts.filter((p) => `${p.partNumber} ${p.barcode} ${p.description}`.toLowerCase().includes(q))
-    : [...state.parts].sort((a, b) => a.partNumber.localeCompare(b.partNumber))
+    ? activeParts.filter((p) => `${p.partNumber} ${p.barcode} ${p.description}`.toLowerCase().includes(q))
+    : [...activeParts].sort((a, b) => a.partNumber.localeCompare(b.partNumber))
   ).slice(0, 30);
   return (
     <>
@@ -2813,7 +3004,8 @@ function OutstandingReturns(props: Shared & { job: Job }) {
         return (
           <div key={l.partId} className="row-between wrap">
             <span>
-              <strong>{qtyFmt(l.outstanding)} × {part.partNumber}</strong>{" "}
+              <strong>{qtyFmt(l.outstanding)} × {part.partNumber}</strong>
+              {part.archived && <> <span className="chip archived-chip">Archived</span></>}{" "}
               <span className="muted">{part.description}</span>
             </span>
             {can("issue") && (
@@ -2960,10 +3152,12 @@ function MoveForm(props: Shared & { move: MoveProps; tech: boolean }) {
   const scanCtxRef = useRef({
     state: props.state, say: props.say,
     canCreateJobs: props.can("create_jobs"), requestCreateJob: props.requestCreateJob,
+    canEditParts: props.can("edit_parts"), setDetailPartId: props.setDetailPartId,
   });
   scanCtxRef.current = {
     state: props.state, say: props.say,
     canCreateJobs: props.can("create_jobs"), requestCreateJob: props.requestCreateJob,
+    canEditParts: props.can("edit_parts"), setDetailPartId: props.setDetailPartId,
   };
   const [scanStatus, setScanStatus] = useState("");
   /** Transfer with both ends set: a rescan replaces the end scanned last. */
@@ -2973,7 +3167,7 @@ function MoveForm(props: Shared & { move: MoveProps; tech: boolean }) {
   useEffect(() => registerScanTarget({
     title: "Scan part, location or job code",
     onCode: (code) => {
-      const { state: s, say, canCreateJobs, requestCreateJob } = scanCtxRef.current;
+      const { state: s, say, canCreateJobs, requestCreateJob, canEditParts, setDetailPartId } = scanCtxRef.current;
       const mv = moveRef.current;
       const type = mv.moveType;
       const note = (msg: string) => { setScanStatus(msg); say(msg); };
@@ -3077,6 +3271,15 @@ function MoveForm(props: Shared & { move: MoveProps; tech: boolean }) {
 
       if (scanned.kind === "part") {
         const found = scanned.part;
+        if (found.archived && type !== "return") {
+          if (canEditParts) {
+            note(`${found.partNumber} is archived — opening it so you can reactivate it.`);
+            setDetailPartId(found.id);
+          } else {
+            note(`${found.partNumber} is archived — ask Admin/Parts to reactivate it if you need it.`);
+          }
+          return;
+        }
         if (type === "return") {
           const jobId = mv.moveJobId;
           if (!jobId) {
@@ -3314,9 +3517,11 @@ function PartPicker({ state, value, onChange, placeholder, big, restrictPartIds,
   const [query, setQuery] = useState("");
   const [open, setOpen] = useState(false);
   const q = query.trim().toLowerCase();
+  // Archived parts are never pickable — except on a return, where the
+  // restricted list is parts still out on the job and must come back.
   const pool = restrictPartIds
     ? state.parts.filter((p) => restrictPartIds.includes(p.id))
-    : state.parts;
+    : state.parts.filter((p) => !p.archived);
   const results = (q
     ? pool.filter((p) => `${p.partNumber} ${p.barcode} ${p.description}`.toLowerCase().includes(q))
     : pool
@@ -3404,11 +3609,11 @@ function LocationDetail(props: Shared & { locationId: string; onClose: () => voi
                   <span>
                     <button className="linklike" onClick={() => { props.onClose(); props.setDetailPartId(part.id); }}>
                       <strong>{part.partNumber}</strong>
-                    </button> {part.description} — <strong>{qtyFmt(row.qty)}</strong>
+                    </button>{part.archived && <> <span className="chip archived-chip">Archived</span></>} {part.description} — <strong>{qtyFmt(row.qty)}</strong>
                   </span>
                   <span className="row tight">
-                    {can("issue") && <button className="btn small primary" onClick={() => props.startMove("issue", part.id, loc.id)}>Issue to job</button>}
-                    {can("transfer") && <button className="btn small" onClick={() => props.startMove("transfer", part.id, loc.id)}>Transfer part</button>}
+                    {can("issue") && !part.archived && <button className="btn small primary" onClick={() => props.startMove("issue", part.id, loc.id)}>Issue to job</button>}
+                    {can("transfer") && !part.archived && <button className="btn small" onClick={() => props.startMove("transfer", part.id, loc.id)}>Transfer part</button>}
                   </span>
                 </li>
               );
@@ -3461,7 +3666,7 @@ function JobDetail(props: Shared & { jobId: string; onClose: () => void }) {
                 const part = state.parts.find((x) => x.id === l.partId);
                 return (
                   <li key={l.id}>
-                    {qtyFmt(l.qtyPlanned)} × <strong>{part?.partNumber ?? "?"}</strong> {part?.description}
+                    {qtyFmt(l.qtyPlanned)} × <strong>{part?.partNumber ?? "?"}</strong>{part?.archived && <> <span className="chip archived-chip">Archived</span></>} {part?.description}
                     {part && <span className="muted"> · {qtyFmt(onHand(state, part.id))} on hand</span>}
                   </li>
                 );
@@ -3516,7 +3721,15 @@ function PartDetail(props: Shared & { partId: string; onClose: () => void }) {
           <h2 className="no-margin">{part.partNumber}</h2>
           <button className="btn ghost" onClick={props.onClose}>Close ✕</button>
         </div>
-        <p>{part.description}</p>
+        <p>{part.description}{part.archived && <> <span className="chip archived-chip">Archived</span></>}</p>
+        {part.archived && (
+          <p className="notice">
+            This part is archived (discontinued) — hidden from Find, the part
+            pickers and reorder lists. Its stock and history are kept, and it
+            can still be returned from a job it was issued to.
+            {can("edit_parts") ? " Reactivate it below to use it again." : " Ask Admin/Parts to reactivate it if you need it."}
+          </p>
+        )}
         <p className="muted">
           {props.nameOf(state.categories, part.categoryId)} · {props.nameOf(state.suppliers, part.supplierId)}
           {part.barcode && <> · barcode {part.barcode}</>}
@@ -3540,9 +3753,9 @@ function PartDetail(props: Shared & { partId: string; onClose: () => void }) {
                   <li key={s.locationId} className="row-between wrap">
                     <span><strong>{loc?.code}</strong> {loc?.name} — <strong>{qtyFmt(s.qty)}</strong></span>
                     <span className="row tight">
-                      {can("issue") && <button className="btn small primary" onClick={() => props.startMove("issue", part.id, s.locationId)}>Issue to job</button>}
-                      {can("transfer") && <button className="btn small" onClick={() => props.startMove("transfer", part.id, s.locationId)}>Transfer part</button>}
-                      {can("count") && <button className="btn small" onClick={() => props.startMove("count", part.id)}>Count stock</button>}
+                      {can("issue") && !part.archived && <button className="btn small primary" onClick={() => props.startMove("issue", part.id, s.locationId)}>Issue to job</button>}
+                      {can("transfer") && !part.archived && <button className="btn small" onClick={() => props.startMove("transfer", part.id, s.locationId)}>Transfer part</button>}
+                      {can("count") && !part.archived && <button className="btn small" onClick={() => props.startMove("count", part.id)}>Count stock</button>}
                     </span>
                   </li>
                 );
@@ -3550,7 +3763,7 @@ function PartDetail(props: Shared & { partId: string; onClose: () => void }) {
             </ul>
           )}
         <div className="row">
-          {can("receive") && <button className="btn" onClick={() => props.startMove("check_in", part.id)}>Receive into stock</button>}
+          {can("receive") && !part.archived && <button className="btn" onClick={() => props.startMove("check_in", part.id)}>Receive into stock</button>}
           <span className="muted small">Returning a part? Open its job under Jobs — returns come off that job.</span>
           {can("edit_parts") && (
             <button className="btn" onClick={() => setEditing(!editing)}>{editing ? "Close part editor" : "Edit part"}</button>
@@ -3559,6 +3772,19 @@ function PartDetail(props: Shared & { partId: string; onClose: () => void }) {
 
         {editing && can("edit_parts") && (
           <PartForm {...props} editing={part} inOverlay onDone={() => setEditing(false)} />
+        )}
+
+        {can("edit_parts") && (
+          <section className="panel">
+            <h3>{part.archived ? "Reactivate or delete this part" : "Archive or delete this part"}</h3>
+            <p className="muted small">
+              Archive a discontinued part to hide it from Find, pickers and
+              reorder lists without losing stock or history. Delete is only
+              for a part created by mistake and never used — no movements,
+              not planned on any job, no stock on hand.
+            </p>
+            <PartArchiveDeleteActions {...props} part={part} />
+          </section>
         )}
 
         <BinLabel part={part} locations={places.filter((s) => s.qty !== 0)
@@ -3895,12 +4121,12 @@ function downloadReorderCsv(state: AppState, props: Shared) {
   saveCsv("reorder.csv", rows);
 }
 function downloadPartsCsv(state: AppState, props: Shared) {
-  const rows = [["part_number", "barcode", "description", "category", "unit", "supplier", "cost", "reorder_point", "on_hand"]];
+  const rows = [["part_number", "barcode", "description", "category", "unit", "supplier", "cost", "reorder_point", "on_hand", "archived"]];
   for (const p of state.parts) {
     rows.push([p.partNumber, p.barcode, p.description,
       props.nameOf(state.categories, p.categoryId), props.nameOf(state.units, p.unitId),
       props.nameOf(state.suppliers, p.supplierId), String(p.cost),
-      String(p.reorderPoint), String(onHand(state, p.id))]);
+      String(p.reorderPoint), String(onHand(state, p.id)), p.archived ? "yes" : ""]);
   }
   saveCsv("parts.csv", rows);
 }
