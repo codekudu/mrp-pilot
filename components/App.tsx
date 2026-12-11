@@ -35,6 +35,36 @@ const money = (n: number) => `$${n.toLocaleString(undefined, { maximumFractionDi
 const money2 = (n: number) => `$${(Number(n) || 0).toFixed(2)}`;
 const qtyFmt = (n: number) => (Number.isInteger(n) ? String(n) : String(Math.round(n * 1000) / 1000));
 
+/** Plain shop language for movement types — buttons say what happens,
+ *  history says what happened. Never "Submit issue" / "Record check_in". */
+const MOVEMENT_BUTTON: Record<MovementType, string> = {
+  issue: "Issue part to job",
+  transfer: "Transfer part to location",
+  return: "Return part to stock",
+  check_in: "Receive part into stock",
+  count: "Save counted quantity",
+};
+const MOVEMENT_PAST: Record<MovementType, string> = {
+  issue: "Issued to job",
+  transfer: "Transferred",
+  return: "Returned to stock",
+  check_in: "Received into stock",
+  count: "Counted",
+};
+const PERMISSION_LABEL: Record<Permission, string> = {
+  receive: "Receive parts into stock",
+  issue: "Issue parts to jobs / take returns",
+  transfer: "Transfer parts between locations",
+  count: "Count stock",
+  edit_parts: "Add / edit parts",
+  edit_jobs: "Create / edit jobs",
+  edit_locations: "Add / edit locations",
+  see_costs: "See part costs",
+  see_reports: "See reports",
+  manage_settings: "Change settings",
+  manage_people: "Add / remove people and PINs",
+};
+
 export default function App() {
   const [state, setStateRaw] = useState<AppState>(() => seedState());
   const [user, setUser] = useState<Member | null>(null);
@@ -306,7 +336,7 @@ export default function App() {
     const from = moveFrom || null;
     const to = moveTo || null;
     const jobId = moveType === "issue" || moveType === "return" ? moveJobId || null : null;
-    const label = `${moveType.replace("_", " ")}: ${qtyFmt(moveQty)} × ${part.partNumber}`;
+    const label = `${MOVEMENT_PAST[moveType]}: ${qtyFmt(moveQty)} × ${part.partNumber}`;
     if (liveCtx) {
       try {
         await applyMovementRpc({
@@ -315,7 +345,7 @@ export default function App() {
           idempotencyKey: newIdempotencyKey(),
           actorMembershipId: user.id,
         });
-        say(`${label} recorded for ${user.name}.`);
+        say(`${label} — recorded under ${user.name}.`);
         await refreshLive();
         return true;
       } catch (e) {
@@ -330,7 +360,7 @@ export default function App() {
     });
     if (!result.ok) { say(result.error); return false; }
     applyState(result.state);
-    say(`${label} recorded for ${user.name}.`);
+    say(`${label} — recorded under ${user.name}.`);
     return true;
   }
 
@@ -517,17 +547,17 @@ export default function App() {
         <div className="row top-actions">
           {user.role !== "tech" && (
             <div className="segmented" role="tablist" aria-label="View">
-              <button className={effectiveView === "admin" ? "seg active" : "seg"} onClick={() => switchView("admin")}>Admin</button>
-              <button className={effectiveView === "tech" ? "seg active" : "seg"} onClick={() => switchView("tech")}>Tech</button>
+              <button className={effectiveView === "admin" ? "seg active" : "seg"} onClick={() => switchView("admin")}>Admin view</button>
+              <button className={effectiveView === "tech" ? "seg active" : "seg"} onClick={() => switchView("tech")}>Tech view</button>
             </div>
           )}
           <span className="muted user-chip">{user.name} · {user.role}</span>
           <button className="btn ghost" onClick={() => { setUser(null); setDetailPartId(null); }}>
-            Switch / lock
+            Switch user / lock
           </button>
           {liveCtx && (
             <button className="btn ghost" title="Sign this device out of the business login"
-              onClick={safeSignOut}>Sign out device</button>
+              onClick={safeSignOut}>Sign this device out</button>
           )}
         </div>
       </header>
@@ -597,7 +627,7 @@ function AdminShell(props: Shared & {
     { id: "dashboard", label: "Dashboard", show: true },
     { id: "parts", label: "Parts", show: true },
     { id: "locations", label: "Locations", show: true },
-    { id: "move", label: "Move", show: true },
+    { id: "move", label: "Move parts", show: true },
     { id: "jobs", label: "Jobs", show: true },
     { id: "reports", label: "Reports", show: can("see_reports") },
     { id: "settings", label: "Settings", show: can("manage_settings") },
@@ -624,9 +654,9 @@ function AdminShell(props: Shared & {
         {active === "locations" && <LocationsAdmin {...props} />}
         {active === "move" && (
           <>
-            <h1>Move parts</h1>
+            <h1>Issue, transfer or receive parts</h1>
             <MoveForm {...props} move={props.move} tech={false} />
-            <h2>Recent movements</h2>
+            <h2>Recent part movements</h2>
             <MovementList state={props.state} locCode={props.locCode} limit={20} />
           </>
         )}
@@ -646,14 +676,14 @@ function Dashboard(props: Shared & { setScreen: (s: Screen) => void; setPartForm
       <div className="page-head">
         <h1>Dashboard</h1>
         <div className="row">
-          <button className="btn scan" onClick={() => props.openScanner("Scan a part")}>Scan</button>
+          <button className="btn scan" onClick={() => props.openScanner("Scan a part")}>Scan part</button>
           {can("edit_parts") && <button className="btn" onClick={() => { props.setPartFormOpen(true); props.setScreen("parts"); }}>Add part</button>}
-          <button className="btn primary" onClick={() => props.startMove("issue")}>Issue to job</button>
+          <button className="btn primary" onClick={() => props.startMove("issue")}>Issue part to job</button>
         </div>
       </div>
       <div className="cards">
         <button className="card stat" onClick={() => props.setScreen("parts")}>
-          <h3>{state.parts.length}</h3><p>Parts in master</p>
+          <h3>{state.parts.length}</h3><p>Parts in system</p>
         </button>
         <button className={`card stat ${lowStock.length ? "warn" : ""}`} onClick={() => props.setScreen("reports")}>
           <h3>{lowStock.length}</h3><p>At / below reorder point</p>
@@ -753,10 +783,10 @@ function PartsAdmin(props: Shared & {
       <div className="page-head">
         <h1>Parts</h1>
         <div className="row">
-          <button className="btn scan" onClick={() => props.openScanner("Scan to add or find a part")}>Scan</button>
+          <button className="btn scan" onClick={() => props.openScanner("Scan to add or find a part")}>Scan part</button>
           {can("edit_parts") && (
             <button className="btn primary" onClick={() => { props.clearScanSeed(); props.setPartFormOpen(!props.partFormOpen); }}>
-              {props.partFormOpen ? "Close form" : "Add part"}
+              {props.partFormOpen ? "Close part form" : "Add new part"}
             </button>
           )}
         </div>
@@ -931,13 +961,13 @@ function PartForm(props: Shared & {
 
   return (
     <section className="panel">
-      <h2>{editing ? `Edit ${editing.partNumber}` : "Add a part"}</h2>
+      <h2>{editing ? `Edit part ${editing.partNumber}` : "Add a new part"}</h2>
       <div className="grid">
         <label>Part number<input className="input" value={form.partNumber} onChange={(e) => set({ partNumber: e.target.value })} /></label>
         <label>Barcode (supplier)
           <span className="row tight">
             <input className="input grow" value={form.barcode} onChange={(e) => set({ barcode: e.target.value })} />
-            <button type="button" className="btn scan" onClick={() => props.openScanner("Scan barcode", (code) => set({ barcode: code }))}>Scan</button>
+            <button type="button" className="btn scan" onClick={() => props.openScanner("Scan supplier barcode", (code) => set({ barcode: code }))}>Scan barcode</button>
           </span>
         </label>
         <label>Description<input className="input" value={form.description} onChange={(e) => set({ description: e.target.value })} /></label>
@@ -952,8 +982,8 @@ function PartForm(props: Shared & {
         <label>Lead time (days)<input className="input" type="number" min="0" value={form.leadTimeDays} onChange={(e) => set({ leadTimeDays: Number(e.target.value) })} /></label>
         {!editing && (
           <>
-            <label>Opening stock<input className="input" type="number" min="0" value={form.openingQty} onChange={(e) => set({ openingQty: Number(e.target.value) })} /></label>
-            <label>Opening location
+            <label>Starting quantity on hand<input className="input" type="number" min="0" value={form.openingQty} onChange={(e) => set({ openingQty: Number(e.target.value) })} /></label>
+            <label>Starting location
               <select className="input" value={form.openingLocationId} onChange={(e) => set({ openingLocationId: e.target.value })}>
                 {state.locations.map((l) => <option key={l.id} value={l.id}>{l.code} — {l.name}</option>)}
               </select>
@@ -963,7 +993,7 @@ function PartForm(props: Shared & {
       </div>
       <div className="row">
         <button className="btn primary" disabled={busy} onClick={() => void save()}>
-          {busy ? "Saving…" : editing ? "Save part" : "Add part"}
+          {busy ? "Saving part…" : editing ? "Save part changes" : "Add part to system"}
         </button>
         <button className="btn ghost" onClick={props.onDone}>Cancel</button>
       </div>
@@ -1039,10 +1069,10 @@ function LocationsAdmin(props: Shared) {
                 <button className="btn" onClick={() => setOpenId(open ? null : loc.id)}>
                   {open ? "Hide stock" : "View stock"}
                 </button>
-                {can("receive") && <button className="btn" onClick={() => props.startMove("check_in")}>Check in</button>}
+                {can("receive") && <button className="btn" onClick={() => props.startMove("check_in")}>Receive into stock</button>}
                 {can("edit_locations") && (
                   <button className="btn ghost" onClick={() => { setEditingId(loc.id); setForm({ code: loc.code, name: loc.name }); window.scrollTo({ top: 0, behavior: "smooth" }); }}>
-                    Edit
+                    Edit location
                   </button>
                 )}
                 {can("edit_locations") && (
@@ -1051,7 +1081,7 @@ function LocationsAdmin(props: Shared) {
                     if (!window.confirm(`Delete location ${loc.code}? Movement history referencing it will block this in live mode.`)) return;
                     props.applyState({ ...state, locations: state.locations.filter((l) => l.id !== loc.id) });
                     say(`Location ${loc.code} deleted.`);
-                  }}>Delete</button>
+                  }}>Delete location</button>
                 )}
               </div>
               {open && (
@@ -1069,8 +1099,8 @@ function LocationsAdmin(props: Shared) {
                           </span>
                           <span className="row tight">
                             <strong>{qtyFmt(s.qty)}</strong>
-                            {can("issue") && <button className="btn small" onClick={() => props.startMove("issue", part.id, loc.id)}>Issue</button>}
-                            {can("transfer") && <button className="btn small" onClick={() => props.startMove("transfer", part.id, loc.id)}>Transfer</button>}
+                            {can("issue") && <button className="btn small" onClick={() => props.startMove("issue", part.id, loc.id)}>Issue to job</button>}
+                            {can("transfer") && <button className="btn small" onClick={() => props.startMove("transfer", part.id, loc.id)}>Transfer part</button>}
                           </span>
                         </li>
                       );
@@ -1096,7 +1126,7 @@ function JobsAdmin(props: Shared) {
       <div className="page-head">
         <h1>Jobs</h1>
         <label className="check inline">
-          <input type="checkbox" checked={showDone} onChange={(e) => setShowDone(e.target.checked)} /> Show done
+          <input type="checkbox" checked={showDone} onChange={(e) => setShowDone(e.target.checked)} /> Show finished jobs
         </label>
       </div>
       {can("edit_jobs") && <AddJob {...props} />}
@@ -1126,7 +1156,7 @@ function JobCard(props: Shared & { job: Job }) {
         <div className="row tight">
           {can("see_costs") && <span className="chip">Parts {money2(cost)}</span>}
           {can("issue") && job.status === "open" && (
-            <button className="btn primary" onClick={() => props.startMove("issue", "", "", job.id)}>Issue part</button>
+            <button className="btn primary" onClick={() => props.startMove("issue", "", "", job.id)}>Issue part to this job</button>
           )}
           {can("edit_jobs") && (
             <button className="btn" onClick={() => {
@@ -1134,8 +1164,8 @@ function JobCard(props: Shared & { job: Job }) {
                 ...state,
                 jobs: state.jobs.map((j) => j.id === job.id ? { ...j, status: j.status === "open" ? "done" as const : "open" as const } : j),
               });
-              props.say(`Job ${job.number} marked ${job.status === "open" ? "done" : "open"}.`);
-            }}>{job.status === "open" ? "Mark done" : "Reopen"}</button>
+              props.say(`Job ${job.number} marked ${job.status === "open" ? "finished" : "open again"}.`);
+            }}>{job.status === "open" ? "Mark job finished" : "Reopen job"}</button>
           )}
         </div>
       </div>
@@ -1160,12 +1190,12 @@ function JobCard(props: Shared & { job: Job }) {
                     <td>{qtyFmt(have)}</td>
                     <td className="row tight">
                       {can("issue") && job.status === "open" && part && (
-                        <button className="btn small" onClick={() => props.startMove("issue", part.id, "", job.id)}>Issue</button>
+                        <button className="btn small" onClick={() => props.startMove("issue", part.id, "", job.id)}>Issue to job</button>
                       )}
                       {can("edit_jobs") && (
                         <button className="btn small ghost danger" onClick={() =>
                           props.applyState({ ...state, jobLines: state.jobLines.filter((l) => l.id !== line.id) })
-                        }>Remove</button>
+                        }>Remove from plan</button>
                       )}
                     </td>
                   </tr>
@@ -1177,7 +1207,7 @@ function JobCard(props: Shared & { job: Job }) {
       )}
       {can("edit_jobs") && job.status === "open" && (
         <div className="toolbar">
-          <PartPicker state={state} value={planPartId} onChange={setPlanPartId} placeholder="Plan a part…" />
+          <PartPicker state={state} value={planPartId} onChange={setPlanPartId} placeholder="Choose a part to plan…" />
           <input className="input qty" type="number" min="0" value={planQty} aria-label="Planned quantity"
             onChange={(e) => setPlanQty(Number(e.target.value))} />
           <button className="btn" onClick={() => {
@@ -1191,18 +1221,18 @@ function JobCard(props: Shared & { job: Job }) {
                 : [...state.jobLines, { id: uid("jl"), jobId: job.id, partId: planPartId, qtyPlanned: planQty }],
             });
             setPlanPartId(""); setPlanQty(1);
-            props.say(existing ? "Planned quantity updated." : "Planned line added.");
-          }}>Add planned</button>
+            props.say(existing ? "Planned quantity updated." : "Part added to the job plan.");
+          }}>Add part to plan</button>
         </div>
       )}
 
       {issuedMovements.length > 0 && (
         <>
-          <h3>Issued / returned</h3>
+          <h3>Parts issued to / returned from this job</h3>
           <ul className="list">
             {issuedMovements.map((m) => (
               <li key={m.id}>
-                {m.type === "issue" ? "Issued" : "Returned"} {qtyFmt(m.qty)} ×{" "}
+                {m.type === "issue" ? "Issued to job" : "Returned to stock"} {qtyFmt(m.qty)} ×{" "}
                 {state.parts.find((p) => p.id === m.partId)?.partNumber}
                 {m.fromLocationId && <> from {props.locCode(m.fromLocationId)}</>}
                 {m.toLocationId && <> to {props.locCode(m.toLocationId)}</>}
@@ -1225,7 +1255,7 @@ function AddJob(props: Shared) {
   const [busy, setBusy] = useState(false);
   return (
     <section className="panel">
-      <h2>Add a job</h2>
+      <h2>Create a job</h2>
       <div className="grid">
         <label>Job / RO number<input className="input" value={number} onChange={(e) => setNumber(e.target.value)} placeholder="RO-1044" /></label>
         <DropdownWithAdd label="Customer" options={state.customers} value={customerId}
@@ -1254,12 +1284,12 @@ function AddJob(props: Shared) {
               });
             }
             setNumber(""); setNote("");
-            say(`Job ${number.trim()} added.`);
+            say(`Job ${number.trim()} created.`);
           } catch (e) {
             say(friendlyError(e));
           } finally { setBusy(false); }
         })();
-      }}>{busy ? "Adding…" : "Add job"}</button>
+      }}>{busy ? "Creating job…" : "Create job"}</button>
     </section>
   );
 }
@@ -1269,9 +1299,9 @@ function Reports(props: Shared) {
   const [tab, setTab] = useState("reorder");
   const [personFilter, setPersonFilter] = useState("");
   const tabs = [
-    ["reorder", "Reorder"], ["runners", "High-runners"], ["value", "Value"],
-    ["jobs", "Job cost"], ["dead", "Dead stock"], ["people", "Activity by person"],
-    ["history", "Movement history"],
+    ["reorder", "Parts to reorder"], ["runners", "Most-issued parts"], ["value", "Stock value"],
+    ["jobs", "Parts cost by job"], ["dead", "Slow-moving stock"], ["people", "Activity by person"],
+    ["history", "Part movement history"],
   ] as const;
 
   const valueBy = (keyOf: (p: Part) => string, labelOf: (id: string) => string) => {
@@ -1300,8 +1330,8 @@ function Reports(props: Shared) {
       <div className="page-head">
         <h1>Reports</h1>
         <div className="row">
-          <button className="btn" onClick={() => downloadCsv(state)}>Movements CSV</button>
-          <button className="btn" onClick={() => downloadReorderCsv(state, props)}>Reorder CSV</button>
+          <button className="btn" onClick={() => downloadCsv(state)}>Download movements (CSV)</button>
+          <button className="btn" onClick={() => downloadReorderCsv(state, props)}>Download reorder list (CSV)</button>
         </div>
       </div>
       <div className="tabs" role="tablist">
@@ -1332,8 +1362,8 @@ function Reports(props: Shared) {
 
       {tab === "runners" && (
         <section className="panel">
-          <h2>High-running components (issued, last 90 days)</h2>
-          {highRunners.length === 0 ? <p className="muted">No issues in the last 90 days.</p> : (
+          <h2>Most-issued parts (last 90 days)</h2>
+          {highRunners.length === 0 ? <p className="muted">No parts issued to jobs in the last 90 days.</p> : (
             <ul className="list">{highRunners.map(({ part, qty }) => (
               <li key={part.id}>
                 <button className="linklike" onClick={() => props.setDetailPartId(part.id)}><strong>{part.partNumber}</strong></button>
@@ -1445,7 +1475,7 @@ function Reports(props: Shared) {
               <option value="">Everyone</option>
               {state.members.map((m) => <option key={m.id} value={m.id}>{m.name}</option>)}
             </select>
-            <button className="btn" onClick={() => downloadCsv(state)}>Download CSV</button>
+            <button className="btn" onClick={() => downloadCsv(state)}>Download movement history (CSV)</button>
           </div>
           <MovementList
             state={personFilter ? { ...state, movements: state.movements.filter((m) => m.userId === personFilter) } : state}
@@ -1540,17 +1570,17 @@ function Settings(props: Shared) {
           <button className="btn" onClick={() => {
             setDraft({ ...draft, permissions: JSON.parse(JSON.stringify(DEFAULT_PERMISSIONS)) as AppState["permissions"] });
             say("Permissions reset to defaults — save to apply.");
-          }}>Reset to defaults</button>
+          }}>Reset permissions to defaults</button>
         </div>
         <div className="table-wrap">
           <table className="table">
             <thead><tr><th>Permission</th>{(["admin", "parts", "tech"] as Role[]).map((r) => <th key={r}>{r}</th>)}</tr></thead>
             <tbody>
               {ALL_PERMISSIONS.map((p) => (
-                <tr key={p}><td>{p.replace(/_/g, " ")}</td>
+                <tr key={p}><td>{PERMISSION_LABEL[p]}</td>
                   {(["admin", "parts", "tech"] as Role[]).map((r) => (
                     <td key={r}>
-                      <input type="checkbox" aria-label={`${r} ${p}`}
+                      <input type="checkbox" aria-label={`${r}: ${PERMISSION_LABEL[p]}`}
                         checked={(draft.permissions[r] ?? []).includes(p)}
                         onChange={(e) => {
                           const perms = e.target.checked
@@ -1566,8 +1596,8 @@ function Settings(props: Shared) {
           </table>
         </div>
         <p className="muted">
-          Owner always has full access. Techs default to issue/return only — tick
-          <strong> transfer</strong> for tech if they should move parts between
+          Owner always has full access. Techs default to issuing parts to jobs and taking returns only — tick
+          <strong> Transfer parts between locations</strong> for tech if they should move parts between
           locations from the phone. {props.live
             ? "Enforced by Row-Level Security in the database, not just the UI."
             : "Live mode enforces this in the database, not just the UI."}
@@ -1588,8 +1618,8 @@ function Settings(props: Shared) {
           ? "Connected to Supabase: shared live data, RLS-enforced, stock changes only via the movement transaction. Backups: Supabase Dashboard → Database → Backups (Pro plan for daily backups)."
           : "Demo mode: data lives in this browser only. Add Supabase env vars in Vercel (see README) for shared multi-user data."}</p>
         <div className="row">
-          <button className="btn" onClick={() => downloadCsv(state)}>Export movements CSV</button>
-          <button className="btn" onClick={() => downloadPartsCsv(state, props)}>Export parts CSV</button>
+          <button className="btn" onClick={() => downloadCsv(state)}>Download movements (CSV)</button>
+          <button className="btn" onClick={() => downloadPartsCsv(state, props)}>Download parts list (CSV)</button>
           {!props.live && (
             <button className="btn ghost danger" onClick={() => {
               if (!window.confirm("Reset demo data to the sample shop?")) return;
@@ -1628,7 +1658,7 @@ function Settings(props: Shared) {
 
       {dirty && (
         <div className="save-bar" role="region" aria-label="Unsaved settings">
-          <span>Unsaved settings changes</span>
+          <span>You have unsaved settings changes</span>
           <div className="row tight">
             <button className="btn ghost" onClick={() => setDraft({
               businessName: state.businessName,
@@ -1636,7 +1666,7 @@ function Settings(props: Shared) {
               defaultUnitId: state.defaultUnitId,
               allowNegative: state.allowNegative,
               permissions: JSON.parse(JSON.stringify(state.permissions)) as AppState["permissions"],
-            })}>Discard</button>
+            })}>Discard changes</button>
             <button className="btn primary" onClick={() => {
               if (!draft.businessName.trim()) { say("Business name cannot be empty."); return; }
               props.applyState({
@@ -1766,7 +1796,7 @@ function PeopleManager(props: Shared) {
       <h2>People &amp; PINs</h2>
       <p className="muted">
         {props.live
-          ? "One email login signs this device in; everyone else switches with a PIN — no Supabase account per tech. PINs are hashed in the database and verified server-side (5 wrong tries = 5-minute lock). Set a PIN for yourself too, then use Switch / lock in the header."
+          ? "One email login signs this device in; everyone else switches with a PIN — no Supabase account per tech. PINs are hashed in the database and verified server-side (5 wrong tries = 5-minute lock). Set a PIN for yourself too, then use Switch user / lock in the header."
           : "Demo roster with visible PINs. Live mode stores PINs hashed server-side; add/remove/PIN works the same way."}
       </p>
       <ul className="list">
@@ -1812,10 +1842,10 @@ function PeopleManager(props: Shared) {
                     onClick={() => {
                       props.applyState({ ...state, members: state.members.map((x) => x.id === m.id ? { ...x, active: !x.active } : x) });
                       say(`${m.name} ${m.active ? "deactivated" : "reactivated"}.`);
-                    }}>{m.active ? "Deactivate" : "Reactivate"}</button>
+                    }}>{m.active ? "Deactivate user" : "Reactivate user"}</button>
                   <button className="btn small ghost danger" disabled={busy || lastOwner || isActor || isDeviceLogin}
                     title={isDeviceLogin ? "This is the device email login" : isActor ? "You cannot remove yourself" : undefined}
-                    onClick={() => void removeUser(m)}>Remove</button>
+                    onClick={() => void removeUser(m)}>Remove user</button>
                 </span>
               </div>
               <div className="row tight person-pin">
@@ -1852,7 +1882,7 @@ function PeopleManager(props: Shared) {
             onChange={(e) => setAddForm({ ...addForm, pin: e.target.value.replace(/[^0-9]/g, "").slice(0, 8) })} /></label>
       </div>
       <button className="btn primary" disabled={busy} onClick={() => void addUser()}>
-        {busy ? "Working…" : "Add user with PIN"}
+        {busy ? "Adding user…" : "Add user with PIN"}
       </button>
       <p className="muted">
         The last active owner cannot be demoted, deactivated or removed, and
@@ -1924,7 +1954,7 @@ function ListManager(props: Shared & { listKey: ListKey }) {
                     });
                     setRename({ ...rename, [o.id]: "" });
                     say(`Renamed to “${name}”.`);
-                  }}>Rename</button>
+                  }}>Save new name</button>
                 </span>
               </div>
               <div className="row tight">
@@ -1935,17 +1965,17 @@ function ListManager(props: Shared & { listKey: ListKey }) {
                     <option key={x.id} value={x.id}>{x.name}</option>
                   ))}
                 </select>
-                <button className="btn small" disabled={!target} onClick={() => mergeInto(o.id, target, "Merged")}>Merge</button>
+                <button className="btn small" disabled={!target} onClick={() => mergeInto(o.id, target, "Merged")}>Merge into selected</button>
                 <button className="btn small ghost danger" onClick={() => {
                   if (used > 0 && !target) {
-                    say(`“${o.name}” is used by ${used} — pick a replacement above, then Delete.`);
+                    say(`“${o.name}” is used by ${used} — pick a replacement above, then Delete entry.`);
                     return;
                   }
                   if (used > 0 && target) { mergeInto(o.id, target, "Deleted with replacement"); return; }
                   if (!window.confirm(`Delete “${o.name}” from ${label.toLowerCase()}?`)) return;
                   props.applyState({ ...state, [listKey]: state[listKey].filter((x) => x.id !== o.id) });
                   say(`Deleted “${o.name}”.`);
-                }}>Delete</button>
+                }}>Delete entry</button>
               </div>
             </li>
           );
@@ -1955,7 +1985,7 @@ function ListManager(props: Shared & { listKey: ListKey }) {
         <input className="input" placeholder={`New ${label.toLowerCase().replace(/s$/, "")}`}
           value={newName} onChange={(e) => setNewName(e.target.value)}
           onKeyDown={(e) => { if (e.key === "Enter") add(); }} />
-        <button className="btn" onClick={add}>Add</button>
+        <button className="btn" onClick={add}>Add to list</button>
       </div>
     </section>
   );
@@ -1981,7 +2011,7 @@ function TechShell(props: Shared & { screen: Screen; setScreen: (s: Screen) => v
         {active === "find" && <TechFind {...props} />}
         {active === "move" && (
           <>
-            <h1>Move a part</h1>
+            <h1>Issue, transfer or return a part</h1>
             <MoveForm {...props} move={props.move} tech />
           </>
         )}
@@ -1995,13 +2025,13 @@ function TechShell(props: Shared & { screen: Screen; setScreen: (s: Screen) => v
           <span aria-hidden>⇄</span>Move
         </button>
         <button className="bottom-scan" onClick={() => props.openScanner("Scan a part")} aria-label="Scan a part">
-          Scan
+          Scan part
         </button>
         <button className={active === "jobs" ? "bottom-link active" : "bottom-link"} onClick={() => setScreen("jobs")}>
           <span aria-hidden>▤</span>Jobs
         </button>
         <button className="bottom-link" onClick={() => props.startMove(can("receive") ? "check_in" : "return")}>
-          <span aria-hidden>↓</span>{can("receive") ? "Check in" : "Return"}
+          <span aria-hidden>↓</span>{can("receive") ? "Receive" : "Return"}
         </button>
       </nav>
     </div>
@@ -2020,7 +2050,7 @@ function TechFind(props: Shared) {
     <>
       <h1>Find a part</h1>
       <button className="btn scan huge" onClick={() => props.openScanner("Scan a part")}>
-        Scan barcode
+        Scan part barcode or QR code
       </button>
       <input className="input huge-input" placeholder="Search part number or description"
         value={search} onChange={(e) => setSearch(e.target.value)} autoComplete="off" />
@@ -2113,7 +2143,7 @@ function TechJobs(props: Shared) {
                     Issue part to {job.number}
                   </button>
                   <button className="btn" onClick={() => props.startMove("return", "", "", job.id)}>
-                    Return part
+                    Return part to stock
                   </button>
                 </div>
               )}
@@ -2130,11 +2160,11 @@ function MoveForm(props: Shared & { move: MoveProps; tech: boolean }) {
   const { state, can, move, tech } = props;
   const [busy, setBusy] = useState(false);
   const types: [MovementType, string, boolean][] = [
-    ["issue", "Issue to job", can("issue")],
-    ["transfer", "Transfer", can("transfer")],
-    ["return", "Return", can("issue")],
-    ["check_in", "Check in", can("receive")],
-    ["count", "Count", can("count")],
+    ["issue", "Issue part to job", can("issue")],
+    ["transfer", "Transfer part", can("transfer")],
+    ["return", "Return part to stock", can("issue")],
+    ["check_in", "Receive into stock", can("receive")],
+    ["count", "Count stock", can("count")],
   ];
   const visible = types.filter(([, , ok]) => ok);
   const part = state.parts.find((p) => p.id === move.movePartId);
@@ -2157,7 +2187,7 @@ function MoveForm(props: Shared & { move: MoveProps; tech: boolean }) {
           <button key={t} className={move.moveType === t ? "btn primary" : "btn"}
             onClick={() => move.setMoveType(t)}>{label}</button>
         ))}
-        <button className="btn scan" onClick={() => props.openScanner("Scan part for movement", (code) => {
+        <button className="btn scan" onClick={() => props.openScanner("Scan the part you are moving", (code) => {
           const found = findPartByCode(state, code);
           if (found) {
             move.setMovePartId(found.id);
@@ -2167,7 +2197,7 @@ function MoveForm(props: Shared & { move: MoveProps; tech: boolean }) {
           } else {
             props.say(`Barcode ${code} isn't in the system yet — ask Parts/Admin to add it.`);
           }
-        })}>Scan part</button>
+        })}>Scan part barcode</button>
       </div>
       {visible.length === 0 && <p className="notice">Your role cannot record movements. Ask Admin to check the permission matrix.</p>}
 
@@ -2189,7 +2219,7 @@ function MoveForm(props: Shared & { move: MoveProps; tech: boolean }) {
       )}
 
       <div className="field">
-        <span>{move.moveType === "count" ? "Counted qty on hand" : "Quantity"}</span>
+        <span>{move.moveType === "count" ? "How many did you count here?" : "How many parts?"}</span>
         <div className="qty-stepper">
           <button className="btn qty-btn" aria-label="Decrease quantity"
             onClick={() => move.setMoveQty(Math.max(1, move.moveQty - 1))}>−</button>
@@ -2201,9 +2231,9 @@ function MoveForm(props: Shared & { move: MoveProps; tech: boolean }) {
       </div>
 
       {needsFrom && (
-        <label className="field">From location
+        <label className="field">Take part from
           <select className="input big-input" value={move.moveFrom} onChange={(e) => move.setMoveFrom(e.target.value)}>
-            <option value="">Choose where it is…</option>
+            <option value="">Choose the location it is in now…</option>
             {state.locations.map((l) => {
               const qty = part ? state.stock.find((s) => s.partId === part.id && s.locationId === l.id)?.qty ?? 0 : null;
               return <option key={l.id} value={l.id}>{l.code} — {l.name}{qty !== null ? ` (${qtyFmt(qty)} here)` : ""}</option>;
@@ -2212,9 +2242,9 @@ function MoveForm(props: Shared & { move: MoveProps; tech: boolean }) {
         </label>
       )}
       {needsTo && (
-        <label className="field">{move.moveType === "transfer" ? "To location" : "Location"}
+        <label className="field">{move.moveType === "transfer" ? "Move part to" : move.moveType === "count" ? "Location you counted" : "Put part into"}
           <select className="input big-input" value={move.moveTo} onChange={(e) => move.setMoveTo(e.target.value)}>
-            <option value="">Choose destination…</option>
+            <option value="">Choose the location…</option>
             {state.locations.map((l) => (
               <option key={l.id} value={l.id}>{l.code} — {l.name}</option>
             ))}
@@ -2236,12 +2266,10 @@ function MoveForm(props: Shared & { move: MoveProps; tech: boolean }) {
         setBusy(true);
         void move.doMovement().finally(() => setBusy(false));
       }}>
-        {busy ? "Recording…" : `Record ${move.moveType.replace("_", " ")}`}
+        {busy ? "Saving…" : MOVEMENT_BUTTON[move.moveType]}
       </button>
       <p className="muted small">
-        Recorded under {props.user.name}. Simultaneous issues are serialized by
-        the database — if someone took the last unit first, you&apos;ll see exactly
-        how many are left.
+        Saved under {props.user.name}. If someone took the last one first, you&apos;ll see exactly how many are left.
       </p>
     </section>
   );
@@ -2329,7 +2357,7 @@ function PartDetail(props: Shared & { partId: string; onClose: () => void }) {
 
         <h3>Stock by location</h3>
         {places.filter((s) => s.qty !== 0).length === 0
-          ? <p className="muted">No stock anywhere. Check it in to a location.</p>
+          ? <p className="muted">No stock anywhere. Receive it into a location.</p>
           : (
             <ul className="list">
               {places.filter((s) => s.qty !== 0).map((s) => {
@@ -2338,9 +2366,9 @@ function PartDetail(props: Shared & { partId: string; onClose: () => void }) {
                   <li key={s.locationId} className="row-between wrap">
                     <span><strong>{loc?.code}</strong> {loc?.name} — <strong>{qtyFmt(s.qty)}</strong></span>
                     <span className="row tight">
-                      {can("issue") && <button className="btn small primary" onClick={() => props.startMove("issue", part.id, s.locationId)}>Issue</button>}
-                      {can("transfer") && <button className="btn small" onClick={() => props.startMove("transfer", part.id, s.locationId)}>Transfer</button>}
-                      {can("count") && <button className="btn small" onClick={() => props.startMove("count", part.id)}>Count</button>}
+                      {can("issue") && <button className="btn small primary" onClick={() => props.startMove("issue", part.id, s.locationId)}>Issue to job</button>}
+                      {can("transfer") && <button className="btn small" onClick={() => props.startMove("transfer", part.id, s.locationId)}>Transfer part</button>}
+                      {can("count") && <button className="btn small" onClick={() => props.startMove("count", part.id)}>Count stock</button>}
                     </span>
                   </li>
                 );
@@ -2348,10 +2376,10 @@ function PartDetail(props: Shared & { partId: string; onClose: () => void }) {
             </ul>
           )}
         <div className="row">
-          {can("receive") && <button className="btn" onClick={() => props.startMove("check_in", part.id)}>Check in</button>}
-          {can("issue") && <button className="btn" onClick={() => props.startMove("return", part.id)}>Return</button>}
+          {can("receive") && <button className="btn" onClick={() => props.startMove("check_in", part.id)}>Receive into stock</button>}
+          {can("issue") && <button className="btn" onClick={() => props.startMove("return", part.id)}>Return to stock</button>}
           {can("edit_parts") && (
-            <button className="btn" onClick={() => setEditing(!editing)}>{editing ? "Close edit" : "Edit part"}</button>
+            <button className="btn" onClick={() => setEditing(!editing)}>{editing ? "Close part editor" : "Edit part"}</button>
           )}
         </div>
 
@@ -2362,12 +2390,12 @@ function PartDetail(props: Shared & { partId: string; onClose: () => void }) {
         <BinLabel part={part} locations={places.filter((s) => s.qty !== 0)
           .map((s) => state.locations.find((l) => l.id === s.locationId)).filter((l): l is Location => !!l)} />
 
-        <h3>Recent movements</h3>
+        <h3>Recent movements for this part</h3>
         {history.length === 0 ? <p className="muted">No movements yet.</p> : (
           <ul className="list">
             {history.map((m) => (
               <li key={m.id}>
-                <strong>{m.type.replace("_", " ")}</strong> {qtyFmt(m.qty)}
+                <strong>{MOVEMENT_PAST[m.type]}</strong> {qtyFmt(m.qty)}
                 {m.fromLocationId && <> from {props.locCode(m.fromLocationId)}</>}
                 {m.toLocationId && <> to {props.locCode(m.toLocationId)}</>}
                 {m.jobId && <> for {state.jobs.find((j) => j.id === m.jobId)?.number}</>}
@@ -2439,7 +2467,7 @@ function MovementList({ state, locCode, limit }: {
     <ul className="list">
       {state.movements.slice(0, limit).map((m) => (
         <li key={m.id}>
-          <strong>{String(m.type ?? "").replace("_", " ")}</strong> {qtyFmt(m.qty)} ×{" "}
+          <strong>{MOVEMENT_PAST[m.type as MovementType] ?? m.type}</strong> {qtyFmt(m.qty)} ×{" "}
           {state.parts.find((p) => p.id === m.partId)?.partNumber}
           {m.fromLocationId && <> from {locCode(m.fromLocationId)}</>}
           {m.toLocationId && <> to {locCode(m.toLocationId)}</>}
@@ -2490,7 +2518,7 @@ function EmailLogin() {
           onKeyDown={(e) => { if (e.key === "Enter") void submit(); }} /></label>
       </div>
       <button className="btn primary huge" disabled={busy || !email.trim() || !password} onClick={() => void submit()}>
-        {busy ? "Signing in…" : "Sign in"}
+        {busy ? "Signing in…" : "Sign this device in"}
       </button>
       {error && <p className="notice">{error}</p>}
       <p className="muted">Techs don&apos;t need this login — ask an admin to add you in Settings → People with a PIN. This email login is the owner/admin device sign-in.</p>
@@ -2576,7 +2604,7 @@ function PinLogin({ state, live, authMember, onLogin, onVerifyPin, onSignOutDevi
               onKeyDown={(e) => { if (e.key === "Enter") void submit(); }} />
           )}
           <button className="btn primary huge" disabled={busy} onClick={() => void submit()}>
-            {busy ? "Checking…" : pickedNeedsPin ? "Sign in" : `Continue as ${picked.name}`}
+            {busy ? "Checking PIN…" : pickedNeedsPin ? `Start work as ${picked.name}` : `Continue as ${picked.name}`}
           </button>
         </div>
       )}
@@ -2603,7 +2631,7 @@ function downloadCsv(state: AppState) {
   const rows = [["created_at", "type", "part_number", "qty", "from", "to", "job", "user"]];
   for (const m of state.movements) {
     rows.push([
-      m.createdAt, m.type,
+      m.createdAt, MOVEMENT_PAST[m.type] ?? m.type,
       state.parts.find((p) => p.id === m.partId)?.partNumber ?? m.partId,
       String(m.qty),
       state.locations.find((l) => l.id === m.fromLocationId)?.code ?? "",

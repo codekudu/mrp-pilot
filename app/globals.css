@@ -212,7 +212,32 @@ summary { cursor: pointer; font-weight: 600; padding: 8px 0; }
 }
 .print-label .qr { width: 128px; height: 128px; flex: 0 0 128px; }
 .label-part { font-size: 24px; }
-.scan-video { width: 100%; aspect-ratio: 4/3; background: #000; border-radius: 12px; object-fit: cover; }
+.scan-help { margin: 8px 0; }
+.scan-frame { position: relative; border-radius: 12px; overflow: hidden; background: #000; }
+.scan-video { width: 100%; aspect-ratio: 4/3; background: #000; display: block; object-fit: cover; }
+.scan-reticle {
+  position: absolute; inset: 16% 12% 20%; pointer-events: none;
+}
+.scan-reticle .corner {
+  position: absolute; width: 34px; height: 34px;
+  border: 4px solid #fff; filter: drop-shadow(0 1px 3px rgba(0,0,0,.7));
+}
+.scan-reticle .tl { top: 0; left: 0; border-right: 0; border-bottom: 0; border-top-left-radius: 10px; }
+.scan-reticle .tr { top: 0; right: 0; border-left: 0; border-bottom: 0; border-top-right-radius: 10px; }
+.scan-reticle .bl { bottom: 0; left: 0; border-right: 0; border-top: 0; border-bottom-left-radius: 10px; }
+.scan-reticle .br { bottom: 0; right: 0; border-left: 0; border-top: 0; border-bottom-right-radius: 10px; }
+.scan-reticle.found .corner { border-color: #22c55e; }
+.scan-line {
+  position: absolute; left: 4%; right: 4%; height: 3px; border-radius: 2px;
+  background: #f97316; box-shadow: 0 0 10px rgba(249,115,22,.9);
+  animation: scan-sweep 1.6s ease-in-out infinite alternate;
+}
+@keyframes scan-sweep { from { top: 6%; } to { top: 92%; } }
+.scan-status {
+  position: absolute; left: 0; right: 0; bottom: 0; padding: 10px 12px;
+  background: rgba(0,0,0,.62); color: #fff; font-weight: 700; text-align: center;
+  font-size: 15px;
+}
 
 /* ---------- responsive ---------- */
 @media (max-width: 860px) {

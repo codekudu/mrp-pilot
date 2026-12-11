@@ -32,8 +32,17 @@ Phones / tablets / desktop (PWA, installable)
   Find (big search/scan, location chips, Issue/Transfer/Return), Move
   (few taps, qty stepper, searchable part picker), Jobs. Techs always land
   here; owner/admin/parts switch with the Admin/Tech toggle in the header.
-  Techs default to issue/return only — tick **transfer** for the tech role
-  in Settings → Permission matrix if they should transfer between locations.
+  Techs default to issue/return only — tick **Transfer parts between
+  locations** for the tech role in Settings → Permission matrix if they
+  should transfer between locations.
+
+**Scanner:** rear camera in HD with an aiming frame and "Scanning…"
+status; reads QR, Data Matrix, PDF417, Aztec, Code 128/39/93, UPC/EAN,
+ITF and Codabar (native BarcodeDetector on Chrome/Android, ZXing
+elsewhere), torch toggle where supported, beep/vibration on a read,
+photo-of-label fallback and manual entry. Buttons use plain shop
+language ("Issue part to job", "Receive part into stock", "Return part
+to stock") — movement history uses the matching past tense.
 
 **Demo mode:** with no Supabase env vars set, the app runs on seeded local
 data (browser localStorage), clearly labeled DEMO MODE, with the same
