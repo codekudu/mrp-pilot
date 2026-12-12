@@ -200,6 +200,18 @@ h3 { font-size: 16px; margin: 14px 0 8px; }
 }
 .picker-item:last-child { border-bottom: 0; }
 .picker-item:active { background: #fff7ed; }
+/* Selected part chip: replaces the search field once picked, so the
+   result list is gone and the form below is visible again. */
+.picker-selected {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  border: 1px solid #fed7aa; background: #fff7ed; border-radius: 10px;
+  padding: 8px 12px; min-height: 44px; font-size: 16px; min-width: 0;
+}
+.picker-selected.big { min-height: 56px; font-size: 17px; border-radius: 12px; }
+.picker-selected-actions { display: inline-flex; gap: 6px; margin-left: auto; }
+/* Jobs search no-match: message + create button under the search. */
+.job-no-match { display: flex; flex-direction: column; gap: 8px; align-items: flex-start; margin: 10px 0; }
+.job-no-match .btn.huge { margin: 0; }
 
 /* ---------- cards / tables / panels ---------- */
 .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; margin: 14px 0; }

@@ -82,8 +82,13 @@ form while issuing (creates and fills the job field; a return can't go
 to a brand-new job). On the Jobs screen, a bare unknown code is also
 treated as a job code and offered for creation with confirm; everywhere
 else a bare unknown code stays part scan-to-add; a bare unknown code at
-the move form's Job field is likewise treated as a job code. Techs can also type a
-job in on Tech → Jobs (**Create a job**, customer/note optional).
+the move form's Job field is likewise treated as a job code. On the Jobs
+tabs (Admin and Tech) the job search filters live by number/customer/note
+(finished jobs included while searching); a typed or scanned term with no
+match shows "No job found for '<term>'" with a **Create new job '<term>'**
+button directly below the search, plus a plain **Create a job** button that
+expands the form. Selecting a part in the move form's part picker closes
+the result list and shows the part as a chip with Change/Clear.
 Duplicate numbers offer to open/use the existing job. Old bin labels encoding the bare part number still
 work. Labels print from Admin → Locations (single label per location or
 **Print all location labels** sheet), from each job card (**Print job

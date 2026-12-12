@@ -1970,10 +1970,17 @@ function JobsAdmin(props: Shared) {
   const { state, can } = props;
   const [showDone, setShowDone] = useState(false);
   const [search, setSearch] = useState("");
-  const q = search.trim().toLowerCase();
+  // Strip a scanned/typed JOB: prefix so "JOB:RO-1" finds job RO-1.
+  const term = search.trim().replace(/^JOB:/i, "").trim();
+  const q = term.toLowerCase();
+  const matchesSearch = (j: Job) => !q
+    || `${j.number} ${props.nameOf(state.customers, j.customerId)} ${j.note}`.toLowerCase().includes(q);
+  // Searching covers finished jobs too (cards show "finished"), so a
+  // scanned old job is findable without flipping the toggle first.
   const jobs = state.jobs
-    .filter((j) => showDone || j.status === "open")
-    .filter((j) => !q || `${j.number} ${props.nameOf(state.customers, j.customerId)} ${j.note}`.toLowerCase().includes(q));
+    .filter((j) => q || showDone || j.status === "open")
+    .filter(matchesSearch);
+  const noMatch = !!q && jobs.length === 0;
   // Scan beside the job search: a known job code searches for it; an
   // unknown JOB: label (or bare paperwork code — this is the Jobs
   // screen) offers to create it, since job codes can't all be planned.
@@ -1990,12 +1997,12 @@ function JobsAdmin(props: Shared) {
     }
     if (scanned.kind === "ambiguous") { props.say(unroutableMessage(scanned) ?? ""); return; }
     const value = scanned.kind === "missing" ? scanned.value : code.trim();
-    if (can("create_jobs")) {
-      props.requestCreateJob(value, (job) => props.setDetailJobId(job.id));
-    } else {
-      setSearch(value);
-      props.say(`Job ${value} isn't in the system yet, and your role can't create jobs — ask Admin to allow "Create new jobs" for your role.`);
-    }
+    // Not found: put the code in the search so the "No job found"
+    // state below offers Create new job '<code>' right under it.
+    setSearch(value);
+    props.say(can("create_jobs")
+      ? `No job found for "${value}" — tap Create new job below the search to add it.`
+      : `Job ${value} isn't in the system yet, and your role can't create jobs — ask Admin to allow "Create new jobs" for your role.`);
   };
   return (
     <>
@@ -2008,15 +2015,23 @@ function JobsAdmin(props: Shared) {
       <div className="toolbar">
         <span className="scan-field grow">
           <input className="input grow" placeholder="Search or scan job…"
-            aria-label="Search jobs"
+            aria-label="Search jobs" maxLength={64} autoComplete="off"
             value={search} onChange={(e) => setSearch(e.target.value)} />
           <ScanFieldButton openScanner={props.openScanner}
             title="Scan the code on the job" ariaLabel="Scan job code"
             onCode={onScanJobSearch} />
         </span>
       </div>
+      {noMatch && (
+        <JobSearchNoMatch term={term} canCreate={can("create_jobs")}
+          onClear={() => setSearch("")}
+          onCreate={() => props.requestCreateJob(term, (job) => {
+            setSearch(job.number);
+            props.setDetailJobId(job.id);
+          })} />
+      )}
       {can("create_jobs") && <AddJob {...props} />}
-      {jobs.length === 0 && <p className="muted">No {showDone ? "" : "open "}jobs{q ? ` match “${search}”` : ""}.</p>}
+      {jobs.length === 0 && !noMatch && <p className="muted">No {showDone ? "" : "open "}jobs yet.</p>}
       {jobs.map((job) => <JobCard key={job.id} {...props} job={job} />)}
       <p className="muted">Planned material drives the shortage warnings on the dashboard. Issued quantities come from movements, so the audit trail stays the source of truth.</p>
     </>
@@ -2171,6 +2186,34 @@ function jobCodeFromScan(props: Shared, code: string): string | null {
 }
 
 /**
+ * "No job found" state directly under the job search (typed or
+ * scanned): one basic button creates the job with the searched term
+ * prefilled, reusing the scan-to-create sheet (customer/note optional,
+ * duplicates offer the existing job).
+ */
+function JobSearchNoMatch({ term, canCreate, big, onCreate, onClear }: {
+  term: string; canCreate: boolean; big?: boolean;
+  onCreate: () => void; onClear: () => void;
+}) {
+  return (
+    <div className="notice job-no-match" role="status">
+      <p className="no-margin">No job found for &ldquo;{term}&rdquo;.</p>
+      {canCreate ? (
+        <button type="button" className={`btn primary${big ? " huge" : ""}`} onClick={onCreate}>
+          Create new job &ldquo;{term}&rdquo;
+        </button>
+      ) : (
+        <p className="muted small">
+          Your role can&apos;t create jobs — ask Admin to allow
+          &ldquo;Create new jobs&rdquo; for your role.
+        </p>
+      )}
+      <button type="button" className="btn ghost" onClick={onClear}>Clear search</button>
+    </div>
+  );
+}
+
+/**
  * Create-a-job form, shared by Admin Jobs and Tech Jobs. Job numbers
  * are free text (RO numbers, names off the paperwork — they can't all
  * be pre-planned). Customer is optional: pick existing, type a new
@@ -2184,6 +2227,7 @@ function AddJob(props: Shared & { tech?: boolean; onCreated?: (job: Job) => void
   const [newCustomer, setNewCustomer] = useState("");
   const [note, setNote] = useState("");
   const [busy, setBusy] = useState(false);
+  const [open, setOpen] = useState(false);
   const duplicate = number.trim()
     ? state.jobs.find((j) => j.number.toLowerCase() === number.trim().replace(/^JOB:/i, "").trim().toLowerCase())
     : undefined;
@@ -2199,6 +2243,7 @@ function AddJob(props: Shared & { tech?: boolean; onCreated?: (job: Job) => void
           note,
         });
         setNumber(""); setNote(""); setCustomerId(""); setNewCustomer("");
+        setOpen(false);
         say(created
           ? `Job ${job.number} created${props.user ? ` by ${props.user.name}` : ""}.`
             + (fallback ? " Run supabase/migration-tech-create-jobs.sql so tech PINs are recorded as the creator." : "")
@@ -2210,9 +2255,20 @@ function AddJob(props: Shared & { tech?: boolean; onCreated?: (job: Job) => void
       } finally { setBusy(false); }
     })();
   };
+  if (!open) {
+    return (
+      <button type="button" className={`btn${props.tech ? " huge" : " block"}`}
+        onClick={() => setOpen(true)}>
+        Create a job
+      </button>
+    );
+  }
   return (
     <section className="panel">
-      <h2>Create a job</h2>
+      <div className="row-between wrap">
+        <h2 className="no-margin">Create a job</h2>
+        <button type="button" className="btn ghost" onClick={() => setOpen(false)}>Cancel</button>
+      </div>
       {props.tech && (
         <p className="muted">
           Type the job / RO number off the paperwork, or tap <strong>Scan</strong> beside
@@ -3197,11 +3253,14 @@ function TechJobs(props: Shared) {
   const { state, can } = props;
   const [labelJobId, setLabelJobId] = useState<string | null>(null);
   const [search, setSearch] = useState("");
-  const q = search.trim().toLowerCase();
+  const term = search.trim().replace(/^JOB:/i, "").trim();
+  const q = term.toLowerCase();
   const matches = (j: Job) => !q
     || `${j.number} ${props.nameOf(state.customers, j.customerId)} ${j.note}`.toLowerCase().includes(q);
   const open = state.jobs.filter((j) => j.status === "open" && matches(j));
-  const finished = state.jobs.filter((j) => j.status === "done" && matches(j)).slice(0, 10);
+  const finishedAll = state.jobs.filter((j) => j.status === "done" && matches(j));
+  const finished = finishedAll.slice(0, 10);
+  const noMatch = !!q && open.length === 0 && finishedAll.length === 0;
   // Scan beside the job search: a known job code searches for it; an
   // unknown JOB: label (or bare paperwork code — this is the Jobs
   // screen) offers to create it, since job codes can't all be planned.
@@ -3217,30 +3276,34 @@ function TechJobs(props: Shared) {
     }
     if (scanned.kind === "ambiguous") { props.say(unroutableMessage(scanned) ?? ""); return; }
     const value = scanned.kind === "missing" ? scanned.value : code.trim();
-    if (can("create_jobs")) {
-      props.requestCreateJob(value, (job) => props.setDetailJobId(job.id));
-    } else {
-      setSearch(value);
-      props.say(`Job ${value} isn't in the system yet, and your role can't create jobs — ask Admin to allow "Create new jobs" for your role.`);
-    }
+    setSearch(value);
+    props.say(can("create_jobs")
+      ? `No job found for "${value}" — tap Create new job below the search to add it.`
+      : `Job ${value} isn't in the system yet, and your role can't create jobs — ask Admin to allow "Create new jobs" for your role.`);
   };
   return (
     <>
       <h1>Open jobs</h1>
       <span className="scan-field">
         <input className="input huge-input grow" placeholder="Search or scan job…"
-          aria-label="Search jobs"
+          aria-label="Search jobs" maxLength={64}
           value={search} onChange={(e) => setSearch(e.target.value)} autoComplete="off" />
         <ScanFieldButton openScanner={props.openScanner}
           title="Scan the code on the job" ariaLabel="Scan job code"
           onCode={onScanJobSearch} />
       </span>
+      {noMatch && (
+        <JobSearchNoMatch term={term} canCreate={can("create_jobs")} big
+          onClear={() => setSearch("")}
+          onCreate={() => props.requestCreateJob(term, (job) => {
+            setSearch(job.number);
+            props.setDetailJobId(job.id);
+          })} />
+      )}
       {can("create_jobs") && <AddJob {...props} tech />}
-      {open.length === 0 && (
+      {open.length === 0 && !noMatch && (
         <p className="muted">
-          {q ? `No open jobs match “${search}”.` : "No open jobs."}{can("create_jobs")
-            ? " Create one above by typing the number, or scan the code on the job."
-            : " Ask Admin to create one, or to allow creating jobs for your role."}
+          {q ? `No open jobs match “${term}”${finishedAll.length ? " — finished matches are below." : "."}` : "No open jobs."}
         </p>
       )}
       <div className="tech-cards">
@@ -3596,7 +3659,10 @@ function MoveForm(props: Shared & { move: MoveProps; tech: boolean }) {
         </label>
       )}
 
-      <label className="field">{isReturn ? "Part still out on this job" : "Part"}
+      {/* div, not label: a <label> around the picker re-focuses the
+          search input when a result is tapped (label activation),
+          which reopened the result list right after selecting. */}
+      <div className="field"><span>{isReturn ? "Part still out on this job" : "Part"}</span>
         <PartPicker state={state} value={move.movePartId} big={tech}
           openScanner={props.openScanner}
           onScanCode={(code) => handleMoveScan(code, "part")}
@@ -3620,7 +3686,7 @@ function MoveForm(props: Shared & { move: MoveProps; tech: boolean }) {
             const first = state.stock.find((s) => s.partId === id && s.qty > 0);
             if (first && needsFrom) move.setMoveFrom(first.locationId);
           }} />
-      </label>
+      </div>
       {isReturn && part && returnJob && (
         <p className="muted">
           {qtyFmt(returnOutstanding)} × {part.partNumber} still out on job {returnJob.number}
@@ -3709,7 +3775,15 @@ function MoveForm(props: Shared & { move: MoveProps; tech: boolean }) {
   );
 }
 
-/** Searchable part picker — a 200-part <select> is unusable on a phone. */
+/**
+ * Searchable part picker — a 200-part <select> is unusable on a phone.
+ * Selecting a part (tap or scan) closes the list immediately and shows
+ * the selected part as a chip with Change/Clear, so the rest of the
+ * form isn't buried under a stale result list. The list also closes
+ * on outside tap and Esc. Item taps use onMouseDown preventDefault so
+ * focus never bounces back into the search input (whose onFocus would
+ * reopen the list — the bug when this sat inside a <label>).
+ */
 function PartPicker({ state, value, onChange, placeholder, big, restrictPartIds, emptyText, openScanner, onScanCode }: {
   state: AppState; value: string; onChange: (id: string) => void;
   placeholder?: string; big?: boolean;
@@ -3723,6 +3797,8 @@ function PartPicker({ state, value, onChange, placeholder, big, restrictPartIds,
   const selected = state.parts.find((p) => p.id === value);
   const [query, setQuery] = useState("");
   const [open, setOpen] = useState(false);
+  const rootRef = useRef<HTMLSpanElement>(null);
+  const inputRef = useRef<HTMLInputElement>(null);
   const q = query.trim().toLowerCase();
   // Archived parts are never pickable — except on a return, where the
   // restricted list is parts still out on the job and must come back.
@@ -3733,29 +3809,79 @@ function PartPicker({ state, value, onChange, placeholder, big, restrictPartIds,
     ? pool.filter((p) => `${p.partNumber} ${p.barcode} ${p.description}`.toLowerCase().includes(q))
     : pool
   ).slice(0, 12);
+
+  const close = () => { setOpen(false); setQuery(""); };
+  const pick = (id: string) => {
+    onChange(id);
+    close();
+    inputRef.current?.blur();
+  };
+
+  // Close on outside tap / Esc while the list is open.
+  useEffect(() => {
+    if (!open) return;
+    const onPointerDown = (e: PointerEvent) => {
+      if (rootRef.current && !rootRef.current.contains(e.target as Node)) close();
+    };
+    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") close(); };
+    document.addEventListener("pointerdown", onPointerDown);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("pointerdown", onPointerDown);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [open ]);
+
+  // Opening via Change focuses the search so typing filters at once.
+  useEffect(() => {
+    if (open) inputRef.current?.focus();
+  }, [open]);
+
+  const scanButton = openScanner && onScanCode && (
+    <ScanFieldButton openScanner={openScanner}
+      title="Scan a part barcode" ariaLabel="Scan part barcode"
+      onCode={(code) => { close(); onScanCode(code); }} />
+  );
+
   return (
-    <span className="picker">
-      <span className="scan-field">
-        <input
-          className={`input grow ${big ? "huge-input" : ""}`}
-          placeholder={selected ? `${selected.partNumber} — ${selected.description}` : (placeholder ?? "Search or scan part…")}
-          aria-label="Search parts"
-          value={open ? query : ""}
-          onFocus={() => { setOpen(true); setQuery(""); }}
-          onChange={(e) => { setQuery(e.target.value); setOpen(true); }}
-          autoComplete="off"
-        />
-        {openScanner && onScanCode && (
-          <ScanFieldButton openScanner={openScanner}
-            title="Scan a part barcode" ariaLabel="Scan part barcode"
-            onCode={(code) => { setOpen(false); setQuery(""); onScanCode(code); }} />
-        )}
-      </span>
+    <span className="picker" ref={rootRef}>
+      {selected && !open ? (
+        <span className="scan-field">
+          <span className={`picker-selected grow${big ? " big" : ""}`} role="status">
+            <strong>{selected.partNumber}</strong>
+            <span className="muted"> {selected.description}</span>
+            <span className="picker-selected-actions">
+              <button type="button" className="btn small"
+                onClick={() => { setQuery(""); setOpen(true); }}>Change</button>
+              <button type="button" className="btn small ghost" aria-label="Clear selected part"
+                onClick={() => pick("")}>Clear ✕</button>
+            </span>
+          </span>
+          {scanButton}
+        </span>
+      ) : (
+        <span className="scan-field">
+          <input
+            ref={inputRef}
+            className={`input grow ${big ? "huge-input" : ""}`}
+            placeholder={selected
+              ? `${selected.partNumber} — ${selected.description}`
+              : (placeholder ?? "Search or scan part…")}
+            aria-label="Search parts"
+            value={open ? query : ""}
+            onFocus={() => { setOpen(true); setQuery(""); }}
+            onChange={(e) => { setQuery(e.target.value); setOpen(true); }}
+            autoComplete="off"
+          />
+          {scanButton}
+        </span>
+      )}
       {open && (
         <span className="picker-list">
           {results.map((p) => (
             <button key={p.id} type="button" className="picker-item"
-              onClick={() => { onChange(p.id); setOpen(false); setQuery(""); }}>
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => pick(p.id)}>
               <strong>{p.partNumber}</strong> {p.description}
               <span className="muted"> · {qtyFmt(onHand(state, p.id))} on hand
                 {state.stock.filter((s) => s.partId === p.id && s.qty !== 0)
@@ -3764,7 +3890,9 @@ function PartPicker({ state, value, onChange, placeholder, big, restrictPartIds,
             </button>
           ))}
           {results.length === 0 && <span className="picker-item muted">{emptyText ?? "No parts match — tap Scan beside the search instead."}</span>}
-          <button type="button" className="picker-item muted" onClick={() => setOpen(false)}>Close</button>
+          <button type="button" className="picker-item muted"
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={close}>Close</button>
         </span>
       )}
     </span>
