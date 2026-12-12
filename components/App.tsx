@@ -651,54 +651,17 @@ export default function App() {
   const [scanSeed, setScanSeed] = useState<{ partNumber: string; barcode: string } | null>(null);
 
   /**
-   * ONE scan button per view (tech bottom footer / admin sidebar), routed
-   * by context: screens with a specific use for a scan register a target
-   * while mounted — part form (fill barcode) beats move form (pick the
-   * part being moved, job already set when issuing from a job). With no
-   * target registered, a scan finds/opens the part, or scan-to-add for
-   * unknown codes when the role can edit parts.
+   * Field-scoped scanning: every search/picker field has its own Scan
+   * button beside it, and that button opens the scanner with a handler
+   * for that field only. No single multi-use footer/sidebar button —
+   * what a scan does is obvious from where you tapped it.
    */
-  type ScanTarget = { title: string; onCode: (c: string) => void };
-  const scanTargetsRef = useRef<ScanTarget[]>([]);
-  const registerScanTarget = useCallback((target: ScanTarget) => {
-    scanTargetsRef.current = [...scanTargetsRef.current, target];
-    return () => {
-      scanTargetsRef.current = scanTargetsRef.current.filter((x) => x !== target);
-    };
+  const openScanner = useCallback((title: string, onCode: (c: string) => void) => {
+    setScanning({
+      title,
+      onCode: (code) => { setScanning(null); onCode(code); },
+    });
   }, []);
-  const openContextScanner = useCallback(() => {
-    const target = scanTargetsRef.current[scanTargetsRef.current.length - 1];
-    if (target) {
-      setScanning({
-        title: target.title,
-        onCode: (code) => { setScanning(null); target.onCode(code); },
-      });
-    } else {
-      setScanning({ title: "Scan a part, location or job code", onCode: handleScannedCode });
-    }
-  }, [handleScannedCode]);
-
-  /**
-   * Scan routing while the Jobs screen is open. A JOB: code works as
-   * everywhere (known opens, unknown offers create). A BARE unknown
-   * code here is treated as a job code off the paperwork (no JOB:
-   * prefix printed) and offers create with confirm — everywhere else a
-   * bare unknown code stays part scan-to-add territory. Known parts /
-   * locations still route normally.
-   */
-  const handleJobsScan = useCallback((code: string) => {
-    const s = stateRef.current;
-    const scanned = parseScannedCode(s, code);
-    if (scanned.kind === "unknown"
-      && (s.permissions[user?.role ?? "tech"] ?? []).includes("create_jobs")) {
-      setPendingJobCreate({
-        number: code.trim(),
-        onCreated: (job) => setDetailJobId(job.id),
-      });
-      return;
-    }
-    handleScannedCode(code);
-  }, [handleScannedCode, user]);
 
   /** Close out / reopen a job as the signed-in (PIN) user. Live mode goes
    *  through the actor-validated set_job_status RPC; demo is local. */
@@ -1007,8 +970,8 @@ export default function App() {
   }
 
   const shared = {
-    state, user, can, nameOf, locCode, say, applyState, openContextScanner, registerScanTarget, setJobStatus,
-    createJob, requestCreateJob, handleJobsScan, setPartArchived, deletePart,
+    state, user, can, nameOf, locCode, say, applyState, openScanner, handleScannedCode, setJobStatus,
+    createJob, requestCreateJob, setPartArchived, deletePart,
     startMove, setDetailPartId, setDetailLocationId, setDetailJobId, lowStock, inventoryValue, shortages, highRunners,
     live: !!liveCtx, liveCtx, refreshLive, resolveListOption, stateRef,
   };
@@ -1055,7 +1018,7 @@ export default function App() {
           screen={screen} setScreen={setScreen}
           move={{ moveType, setMoveType, movePartId, setMovePartId, moveQty, setMoveQty, moveFrom, setMoveFrom, moveTo, setMoveTo, moveJobId, setMoveJobId, doMovement }}
           partFormOpen={partFormOpen} setPartFormOpen={setPartFormOpen}
-          scanSeed={scanSeed} clearScanSeed={() => setScanSeed(null)}
+          scanSeed={scanSeed} clearScanSeed={() => setScanSeed(null)} setScanSeed={setScanSeed}
         />
       ) : (
         <TechShell
@@ -1133,17 +1096,17 @@ type Shared = {
   nameOf: (list: ListOption[], id: string) => string;
   locCode: (id: string | null) => string;
   say: (m: string) => void; applyState: (s: AppState) => void;
-  /** The single scan button (footer/sidebar), routed by registered context. */
-  openContextScanner: () => void;
-  registerScanTarget: (t: { title: string; onCode: (c: string) => void }) => () => void;
+  /** Open the scanner for one specific field; onCode gets the raw code. */
+  openScanner: (title: string, onCode: (c: string) => void) => void;
+  /** Find-screen routing: part opens, LOC: opens location, JOB: opens job,
+   *  unknown bare barcode = scan-to-add (edit-parts roles). */
+  handleScannedCode: (code: string) => void;
   setJobStatus: (job: Job, status: "open" | "done") => Promise<void>;
   createJob: (input: {
     number: string; customerId?: string; customerName?: string; note?: string;
   }) => Promise<{ job: Job; created: boolean; fallback: boolean }>;
   /** Open the create-job sheet prefilled (scan-to-create). */
   requestCreateJob: (number: string, onCreated?: (job: Job) => void) => void;
-  /** Jobs-screen scan routing (bare unknown code = job-code create offer). */
-  handleJobsScan: (code: string) => void;
   setPartArchived: (part: Part, archived: boolean) => Promise<void>;
   deletePart: (part: Part) => Promise<boolean>;
   startMove: (type: MovementType, partId?: string, from?: string, jobId?: string, to?: string) => void;
@@ -1166,6 +1129,49 @@ type MoveProps = {
   moveJobId: string; setMoveJobId: (id: string) => void;
   doMovement: () => Promise<boolean>;
 };
+
+/**
+ * The one scan-button pattern, used beside every search/picker field:
+ * orange, icon + "Scan", >=44px, scoped to its field via onCode.
+ */
+function ScanFieldButton({ openScanner, title, ariaLabel, onCode }: {
+  openScanner: Shared["openScanner"]; title: string; ariaLabel: string;
+  onCode: (code: string) => void;
+}) {
+  return (
+    <button type="button" className="btn scan scan-field-btn" aria-label={ariaLabel}
+      onClick={() => openScanner(title, onCode)}>
+      <span aria-hidden="true">▦</span> Scan
+    </button>
+  );
+}
+
+/**
+ * Plain message when a field's Scan button reads a different kind of
+ * code than the field expects — never silently fill the wrong field.
+ * Returns null when the code is the expected kind (or unknown/ambiguous,
+ * which the caller handles for its field).
+ */
+function wrongCodeMessage(
+  scanned: ReturnType<typeof parseScannedCode>,
+  expected: "part" | "location" | "job",
+  hint: string,
+): string | null {
+  if (scanned.kind === "location" && expected !== "location") {
+    return `That's a location label (${scanned.location.code}) — ${hint}`;
+  }
+  if (scanned.kind === "job" && expected !== "job") {
+    return `That's a job label (job ${scanned.job.number}) — ${hint}`;
+  }
+  if (scanned.kind === "part" && expected !== "part") {
+    return `That's a part code (${scanned.part.partNumber}) — ${hint}`;
+  }
+  if (scanned.kind === "missing") {
+    const kind = scanned.prefix === "LOC" ? "location" : scanned.prefix === "JOB" ? "job" : "part";
+    if (kind !== expected) return `That's a ${kind} label (${scanned.value}) — ${hint}`;
+  }
+  return null;
+}
 
 /** Planned lines for a job that haven't been fully issued yet. */
 function plannedStillNeeded(state: AppState, jobId: string): string[] {
@@ -1190,6 +1196,7 @@ function AdminShell(props: Shared & {
   screen: Screen; setScreen: (s: Screen) => void; move: MoveProps;
   partFormOpen: boolean; setPartFormOpen: (b: boolean) => void;
   scanSeed: { partNumber: string; barcode: string } | null; clearScanSeed: () => void;
+  setScanSeed: (s: { partNumber: string; barcode: string } | null) => void;
 }) {
   const { screen, setScreen, can } = props;
   const nav: { id: Screen; label: string; show: boolean }[] = [
@@ -1211,10 +1218,10 @@ function AdminShell(props: Shared & {
               onClick={() => setScreen(n.id)}>{n.label}</button>
           ))}
         </nav>
-        <button className="btn scan big" onClick={props.openContextScanner}>Scan code</button>
         <p className="muted small">
-          Scan a part, location (LOC:) or job (JOB:) code — it opens that
-          part, location or job, or fills the form you have open.{" "}
+          Every search and picker field has its own Scan button beside it —
+          scan a part, location (LOC:) or job (JOB:) code right where you
+          need it.{" "}
           {props.live ? "Shared live data. Every stock change is a logged movement."
             : "Demo data lives in this browser only."}
         </p>
@@ -1418,6 +1425,7 @@ function PartArchiveDeleteActions(props: Shared & { part: Part; compact?: boolea
 function PartsAdmin(props: Shared & {
   partFormOpen: boolean; setPartFormOpen: (b: boolean) => void;
   scanSeed: { partNumber: string; barcode: string } | null; clearScanSeed: () => void;
+  setScanSeed: (s: { partNumber: string; barcode: string } | null) => void;
 }) {
   const { state, can } = props;
   const [search, setSearch] = useState("");
@@ -1426,6 +1434,34 @@ function PartsAdmin(props: Shared & {
   const [onlyLow, setOnlyLow] = useState(false);
   const [showArchived, setShowArchived] = useState(false);
   const archivedCount = state.parts.filter((p) => p.archived).length;
+  // Scan beside the part search: a part code searches for that part; an
+  // unknown barcode starts scan-to-add; location/job labels are pointed
+  // at their own screens instead of filling this search.
+  const onScanPartSearch = (code: string) => {
+    const scanned = parseScannedCode(props.stateRef.current, code);
+    const wrong = wrongCodeMessage(scanned, "part",
+      "use the Scan button beside the location or job search on those screens.");
+    if (wrong) { props.say(wrong); return; }
+    if (scanned.kind === "part") {
+      if (scanned.part.archived) setShowArchived(true);
+      setSearch(scanned.part.partNumber);
+      props.say(scanned.part.archived
+        ? `${scanned.part.partNumber} is archived — showing it so you can reactivate it.`
+        : `Found ${scanned.part.partNumber} — ${scanned.part.description}.`);
+      return;
+    }
+    if (scanned.kind === "ambiguous") { props.say(unroutableMessage(scanned) ?? ""); return; }
+    // Unknown bare barcode / PART: label for a part not in the system.
+    const value = scanned.kind === "missing" ? scanned.value : code.trim();
+    if (can("edit_parts")) {
+      props.setScanSeed({ partNumber: value, barcode: value });
+      props.setPartFormOpen(true);
+      props.say(`New barcode ${value} — add the part details to create it.`);
+    } else {
+      setSearch(value);
+      props.say(`Barcode ${value} isn't in the system yet — ask Parts/Admin to add it.`);
+    }
+  };
   const rows = state.parts
     .filter((p) => showArchived || !p.archived)
     .filter((p) => !categoryFilter || p.categoryId === categoryFilter)
@@ -1456,8 +1492,14 @@ function PartsAdmin(props: Shared & {
       )}
 
       <div className="toolbar">
-        <input className="input grow" placeholder="Search part number, barcode, description"
-          value={search} onChange={(e) => setSearch(e.target.value)} />
+        <span className="scan-field grow">
+          <input className="input grow" placeholder="Search or scan part…"
+            aria-label="Search parts"
+            value={search} onChange={(e) => setSearch(e.target.value)} />
+          <ScanFieldButton openScanner={props.openScanner}
+            title="Scan a part barcode" ariaLabel="Scan part barcode"
+            onCode={onScanPartSearch} />
+        </span>
         <select className="input" value={categoryFilter} onChange={(e) => setCategoryFilter(e.target.value)} aria-label="Category filter">
           <option value="">All categories</option>
           {state.categories.map((o) => <option key={o.id} value={o.id}>{o.name}</option>)}
@@ -1551,9 +1593,6 @@ function PartForm(props: Shared & {
   initial?: Partial<Part> & { openingQty?: number; openingLocationId?: string };
   editing?: Part;
   onDone: () => void;
-  /** Rendered inside the part-detail overlay, which covers the footer/
-   *  sidebar scan button — the one place an extra scan button stays. */
-  inOverlay?: boolean;
 }) {
   const { state, say } = props;
   const editing = props.editing;
@@ -1571,40 +1610,41 @@ function PartForm(props: Shared & {
     openingLocationId: state.locations[0]?.id ?? "",
   });
   const [newNames, setNewNames] = useState<Record<string, string>>({});
-  // While this form is open, the single Scan code button fills fields
-  // instead of searching (context-aware footer/sidebar): a part barcode
-  // fills the barcode field; a location label (LOC:) sets the starting
-  // location on a new part; a job label doesn't belong here.
-  const { registerScanTarget } = props;
-  const partFormCtxRef = useRef({ state: props.state, say: props.say, editing: !!editing, editingId: editing?.id ?? "" });
-  partFormCtxRef.current = { state: props.state, say: props.say, editing: !!editing, editingId: editing?.id ?? "" };
-  useEffect(() => registerScanTarget({
-    title: "Scan supplier barcode (or a location label)",
-    onCode: (code) => {
-      const { state: s, say, editing: isEditing, editingId } = partFormCtxRef.current;
-      const scanned = parseScannedCode(s, code);
-      if (scanned.kind === "location") {
-        if (isEditing) { say("That's a location label — this form needs the part's supplier barcode."); return; }
-        set({ openingLocationId: scanned.location.id });
-        say(`Starting location set to ${scanned.location.code}. Now scan the part's barcode.`);
-        return;
-      }
-      if (scanned.kind === "job") { say("That's a job label — this form needs the part's supplier barcode."); return; }
-      if (scanned.kind === "part" && scanned.part.archived && scanned.part.id !== editingId) {
-        say(`${scanned.part.partNumber} already exists but is archived — reactivate it from Parts → Show archived instead of creating a duplicate.`);
-        return;
-      }
-      const problem = unroutableMessage(scanned);
-      if (problem && scanned.kind !== "missing") { say(problem); return; }
-      // Part label (PART:...) or bare supplier barcode: store the bare value.
-      const value = scanned.kind === "part" ? scanned.part.partNumber
-        : scanned.kind === "missing" ? scanned.value : code.trim();
-      set({ barcode: value });
-      say(`Barcode set to ${value}.`);
-    },
-  }), [registerScanTarget]);
-  const [busy, setBusy] = useState(false);
   const set = (patch: Partial<typeof form>) => setForm((f) => ({ ...f, ...patch }));
+  // Scan beside the barcode field fills the barcode; scan beside the
+  // starting-location picker sets that location. Wrong-kind codes are
+  // pointed at the right field, never filled into the wrong one.
+  const onScanBarcode = (code: string) => {
+    const scanned = parseScannedCode(props.stateRef.current, code);
+    const wrong = wrongCodeMessage(scanned, "part", editing
+      ? "this field needs the part's supplier barcode."
+      : "use the Scan button beside Starting location for a location label.");
+    if (wrong) { say(wrong); return; }
+    if (scanned.kind === "part" && scanned.part.archived && scanned.part.id !== editing?.id) {
+      say(`${scanned.part.partNumber} already exists but is archived — reactivate it from Parts → Show archived instead of creating a duplicate.`);
+      return;
+    }
+    if (scanned.kind === "ambiguous") { say(unroutableMessage(scanned) ?? ""); return; }
+    // Part label (PART:...) or bare supplier barcode: store the bare value.
+    const value = scanned.kind === "part" ? scanned.part.partNumber
+      : scanned.kind === "missing" ? scanned.value : code.trim();
+    set({ barcode: value });
+    say(`Barcode set to ${value}.`);
+  };
+  const onScanStartingLocation = (code: string) => {
+    const scanned = parseScannedCode(props.stateRef.current, code);
+    const wrong = wrongCodeMessage(scanned, "location",
+      "use the Scan button beside the barcode field for a part barcode.");
+    if (wrong) { say(wrong); return; }
+    if (scanned.kind === "location") {
+      set({ openingLocationId: scanned.location.id });
+      say(`Starting location set to ${scanned.location.code}.`);
+      return;
+    }
+    if (scanned.kind === "ambiguous") { say(unroutableMessage(scanned) ?? ""); return; }
+    say(`Location ${code.trim()} isn't in the system — add it on the Locations screen first, or pick from the list.`);
+  };
+  const [busy, setBusy] = useState(false);
 
   async function save() {
     if (!form.partNumber.trim()) { say("Part number is required."); return; }
@@ -1681,15 +1721,13 @@ function PartForm(props: Shared & {
       <div className="grid">
         <label>Part number<input className="input" value={form.partNumber} onChange={(e) => set({ partNumber: e.target.value })} /></label>
         <label>Barcode (supplier)
-          <span className="row tight">
-            <input className="input grow" value={form.barcode} onChange={(e) => set({ barcode: e.target.value })} />
-            {props.inOverlay && (
-              <button type="button" className="btn scan" onClick={props.openContextScanner}>Scan barcode</button>
-            )}
+          <span className="scan-field">
+            <input className="input grow" placeholder="Type or scan barcode…"
+              value={form.barcode} onChange={(e) => set({ barcode: e.target.value })} />
+            <ScanFieldButton openScanner={props.openScanner}
+              title="Scan supplier barcode" ariaLabel="Scan supplier barcode"
+              onCode={onScanBarcode} />
           </span>
-          {!props.inOverlay && (
-            <span className="muted small">Tap Scan code to scan it in — while this form is open, scanning a barcode fills this field{editing ? "" : " and scanning a location label sets the starting location"}.</span>
-          )}
         </label>
         <label>Description<input className="input" value={form.description} onChange={(e) => set({ description: e.target.value })} /></label>
         <DropdownWithAdd label="Category" options={state.categories} value={form.categoryId}
@@ -1705,9 +1743,14 @@ function PartForm(props: Shared & {
           <>
             <label>Starting quantity on hand<input className="input" type="number" min="0" value={form.openingQty} onChange={(e) => set({ openingQty: Number(e.target.value) })} /></label>
             <label>Starting location
-              <select className="input" value={form.openingLocationId} onChange={(e) => set({ openingLocationId: e.target.value })}>
-                {state.locations.map((l) => <option key={l.id} value={l.id}>{l.code} — {l.name}</option>)}
-              </select>
+              <span className="scan-field">
+                <select className="input grow" value={form.openingLocationId} onChange={(e) => set({ openingLocationId: e.target.value })}>
+                  {state.locations.map((l) => <option key={l.id} value={l.id}>{l.code} — {l.name}</option>)}
+                </select>
+                <ScanFieldButton openScanner={props.openScanner}
+                  title="Scan location label" ariaLabel="Scan starting location label"
+                  onCode={onScanStartingLocation} />
+              </span>
             </label>
           </>
         )}
@@ -1729,6 +1772,39 @@ function LocationsAdmin(props: Shared) {
   const [openId, setOpenId] = useState<string | null>(null);
   const [labelId, setLabelId] = useState<string | null>(null);
   const [showAllLabels, setShowAllLabels] = useState(false);
+  const [search, setSearch] = useState("");
+  const visibleLocations = state.locations.filter((l) =>
+    `${l.code} ${l.name}`.toLowerCase().includes(search.trim().toLowerCase()));
+  // Scan beside the location search finds that bin; scan beside the
+  // add-location code fills the code off an existing label.
+  const onScanLocationSearch = (code: string) => {
+    const scanned = parseScannedCode(props.stateRef.current, code);
+    const wrong = wrongCodeMessage(scanned, "location",
+      "use the Scan button beside the part or job search on those screens.");
+    if (wrong) { say(wrong); return; }
+    if (scanned.kind === "location") {
+      setSearch(scanned.location.code);
+      setOpenId(scanned.location.id);
+      say(`Location ${scanned.location.code} — ${scanned.location.name}.`);
+      return;
+    }
+    if (scanned.kind === "ambiguous") { say(unroutableMessage(scanned) ?? ""); return; }
+    const value = scanned.kind === "missing" ? scanned.value : code.trim();
+    setSearch(value);
+    say(`Location ${value} isn't in the system — add it below, or check the label.`);
+  };
+  const onScanLocationCode = (code: string) => {
+    const scanned = parseScannedCode(props.stateRef.current, code);
+    const wrong = wrongCodeMessage(scanned, "location",
+      "this field needs a location code, e.g. BIN-D4.");
+    if (wrong) { say(wrong); return; }
+    const value = (scanned.kind === "location" ? scanned.location.code
+      : scanned.kind === "missing" ? scanned.value : code.trim()).toUpperCase();
+    setForm((f) => ({ ...f, code: value }));
+    say(scanned.kind === "location"
+      ? `Location ${value} already exists — edit it from its card below instead of adding a second one.`
+      : `Location code set to ${value}.`);
+  };
 
   function saveLocation() {
     const code = form.code.trim().toUpperCase();
@@ -1761,10 +1837,20 @@ function LocationsAdmin(props: Shared) {
         )}
       </div>
       <p className="muted">
-        Every location gets a QR label (<code>LOC:BIN-C1</code>). Stick it on the bin:
-        scanning it opens that location, and during a move it fills the
-        take-from / put-into location — no typing, no picking from a list.
+        Every location gets a QR label (<code>LOC:BIN-C1</code>). Stick it on the bin,
+        then scan it with the Scan button beside any location field — the
+        search below, or take-from / put-into during a move.
       </p>
+      <div className="toolbar">
+        <span className="scan-field grow">
+          <input className="input grow" placeholder="Search or scan location…"
+            aria-label="Search locations"
+            value={search} onChange={(e) => setSearch(e.target.value)} />
+          <ScanFieldButton openScanner={props.openScanner}
+            title="Scan location label" ariaLabel="Scan location label"
+            onCode={onScanLocationSearch} />
+        </span>
+      </div>
       {showAllLabels && (
         <section className="panel print-sheet">
           <div className="row-between no-print">
@@ -1783,8 +1869,15 @@ function LocationsAdmin(props: Shared) {
         <section className="panel">
           <h2>{editingId ? "Edit location" : "Add a location"}</h2>
           <div className="grid">
-            <label>Code (printed on the bin)<input className="input" placeholder="BIN-D4" value={form.code}
-              onChange={(e) => setForm({ ...form, code: e.target.value })} /></label>
+            <label>Code (printed on the bin)
+              <span className="scan-field">
+                <input className="input grow" placeholder="BIN-D4" value={form.code}
+                  onChange={(e) => setForm({ ...form, code: e.target.value })} />
+                <ScanFieldButton openScanner={props.openScanner}
+                  title="Scan location label" ariaLabel="Scan location code"
+                  onCode={onScanLocationCode} />
+              </span>
+            </label>
             <label>Name<input className="input" placeholder="Top shelf, brake bay…" value={form.name}
               onChange={(e) => setForm({ ...form, name: e.target.value })} /></label>
           </div>
@@ -1796,7 +1889,7 @@ function LocationsAdmin(props: Shared) {
       )}
 
       <div className="cards locations">
-        {state.locations.map((loc) => {
+        {visibleLocations.map((loc) => {
           const rows = state.stock.filter((s) => s.locationId === loc.id && s.qty !== 0);
           const units = rows.reduce((a, s) => a + s.qty, 0);
           const value = rows.reduce((a, s) => a + s.qty * (state.parts.find((p) => p.id === s.partId)?.cost ?? 0), 0);
@@ -1866,6 +1959,9 @@ function LocationsAdmin(props: Shared) {
         })}
       </div>
       {state.locations.length === 0 && <p className="muted">No locations yet — add your first bin above.</p>}
+      {state.locations.length > 0 && visibleLocations.length === 0 && (
+        <p className="muted">No location matches “{search}”. Clear the search or scan the bin label.</p>
+      )}
     </>
   );
 }
@@ -1873,15 +1969,34 @@ function LocationsAdmin(props: Shared) {
 function JobsAdmin(props: Shared) {
   const { state, can } = props;
   const [showDone, setShowDone] = useState(false);
-  // Jobs-screen scan context: bare unknown code = job-code create offer.
-  const { registerScanTarget, handleJobsScan } = props;
-  const jobsScanRef = useRef(handleJobsScan);
-  jobsScanRef.current = handleJobsScan;
-  useEffect(() => registerScanTarget({
-    title: "Scan a job code (or part / location)",
-    onCode: (code) => jobsScanRef.current(code),
-  }), [registerScanTarget]);
-  const jobs = state.jobs.filter((j) => showDone || j.status === "open");
+  const [search, setSearch] = useState("");
+  const q = search.trim().toLowerCase();
+  const jobs = state.jobs
+    .filter((j) => showDone || j.status === "open")
+    .filter((j) => !q || `${j.number} ${props.nameOf(state.customers, j.customerId)} ${j.note}`.toLowerCase().includes(q));
+  // Scan beside the job search: a known job code searches for it; an
+  // unknown JOB: label (or bare paperwork code — this is the Jobs
+  // screen) offers to create it, since job codes can't all be planned.
+  const onScanJobSearch = (code: string) => {
+    const scanned = parseScannedCode(props.stateRef.current, code);
+    const wrong = wrongCodeMessage(scanned, "job",
+      "use the Scan button beside the part or location search on those screens.");
+    if (wrong) { props.say(wrong); return; }
+    if (scanned.kind === "job") {
+      if (scanned.job.status === "done") setShowDone(true);
+      setSearch(scanned.job.number);
+      props.say(`Job ${scanned.job.number}${scanned.job.status === "done" ? " (finished)" : ""}.`);
+      return;
+    }
+    if (scanned.kind === "ambiguous") { props.say(unroutableMessage(scanned) ?? ""); return; }
+    const value = scanned.kind === "missing" ? scanned.value : code.trim();
+    if (can("create_jobs")) {
+      props.requestCreateJob(value, (job) => props.setDetailJobId(job.id));
+    } else {
+      setSearch(value);
+      props.say(`Job ${value} isn't in the system yet, and your role can't create jobs — ask Admin to allow "Create new jobs" for your role.`);
+    }
+  };
   return (
     <>
       <div className="page-head">
@@ -1890,8 +2005,18 @@ function JobsAdmin(props: Shared) {
           <input type="checkbox" checked={showDone} onChange={(e) => setShowDone(e.target.checked)} /> Show finished jobs
         </label>
       </div>
+      <div className="toolbar">
+        <span className="scan-field grow">
+          <input className="input grow" placeholder="Search or scan job…"
+            aria-label="Search jobs"
+            value={search} onChange={(e) => setSearch(e.target.value)} />
+          <ScanFieldButton openScanner={props.openScanner}
+            title="Scan the code on the job" ariaLabel="Scan job code"
+            onCode={onScanJobSearch} />
+        </span>
+      </div>
       {can("create_jobs") && <AddJob {...props} />}
-      {jobs.length === 0 && <p className="muted">No {showDone ? "" : "open "}jobs.</p>}
+      {jobs.length === 0 && <p className="muted">No {showDone ? "" : "open "}jobs{q ? ` match “${search}”` : ""}.</p>}
       {jobs.map((job) => <JobCard key={job.id} {...props} job={job} />)}
       <p className="muted">Planned material drives the shortage warnings on the dashboard. Issued quantities come from movements, so the audit trail stays the source of truth.</p>
     </>
@@ -1969,7 +2094,25 @@ function JobCard(props: Shared & { job: Job }) {
       )}
       {can("edit_jobs") && job.status === "open" && (
         <div className="toolbar">
-          <PartPicker state={state} value={planPartId} onChange={setPlanPartId} placeholder="Choose a part to plan…" />
+          <PartPicker state={state} value={planPartId} onChange={setPlanPartId} placeholder="Search or scan part to plan…"
+            openScanner={props.openScanner}
+            onScanCode={(code) => {
+              const scanned = parseScannedCode(props.stateRef.current, code);
+              const wrong = wrongCodeMessage(scanned, "part",
+                "this field needs a part barcode or bin label.");
+              if (wrong) { props.say(wrong); return; }
+              if (scanned.kind === "part" && scanned.part.archived) {
+                props.say(`${scanned.part.partNumber} is archived — reactivate it from Parts → Show archived before planning it.`);
+                return;
+              }
+              if (scanned.kind === "part") {
+                setPlanPartId(scanned.part.id);
+                props.say(`Part to plan set to ${scanned.part.partNumber}.`);
+                return;
+              }
+              if (scanned.kind === "ambiguous") { props.say(unroutableMessage(scanned) ?? ""); return; }
+              props.say(`Barcode ${code.trim()} isn't in the system yet — add the part on the Parts screen first.`);
+            }} />
           <input className="input qty" type="number" min="0" value={planQty} aria-label="Planned quantity"
             onChange={(e) => setPlanQty(Number(e.target.value))} />
           <button className="btn" onClick={() => {
@@ -2008,6 +2151,23 @@ function JobCard(props: Shared & { job: Job }) {
       )}
     </section>
   );
+}
+
+/**
+ * Scan beside a create-job number field: a JOB: label or bare paperwork
+ * code fills the number (existing or not — the duplicate notice handles
+ * existing). Part/location codes are pointed elsewhere. Null = no fill.
+ */
+function jobCodeFromScan(props: Shared, code: string): string | null {
+  const scanned = parseScannedCode(props.stateRef.current, code);
+  const wrong = wrongCodeMessage(scanned, "job",
+    "this field needs the code on the job paperwork.");
+  if (wrong) { props.say(wrong); return null; }
+  if (scanned.kind === "ambiguous") { props.say(unroutableMessage(scanned) ?? ""); return null; }
+  const value = scanned.kind === "job" ? scanned.job.number
+    : scanned.kind === "missing" ? scanned.value : code.trim();
+  props.say(`Job number set to ${value}.`);
+  return value;
 }
 
 /**
@@ -2055,15 +2215,19 @@ function AddJob(props: Shared & { tech?: boolean; onCreated?: (job: Job) => void
       <h2>Create a job</h2>
       {props.tech && (
         <p className="muted">
-          Type the job / RO number off the paperwork, or tap <strong>Scan code</strong> in
-          the bottom bar and scan the code on the job — if it isn&apos;t in the
-          system yet, you&apos;ll be offered to create it.
+          Type the job / RO number off the paperwork, or tap <strong>Scan</strong> beside
+          the number field and scan the code on the job.
         </p>
       )}
       <div className="grid">
         <label>Job / RO number
-          <input className="input big-input" value={number} maxLength={64}
-            onChange={(e) => setNumber(e.target.value)} placeholder="RO-1044" autoComplete="off" />
+          <span className="scan-field">
+            <input className="input big-input grow" value={number} maxLength={64}
+              onChange={(e) => setNumber(e.target.value)} placeholder="Type or scan job code…" autoComplete="off" />
+            <ScanFieldButton openScanner={props.openScanner}
+              title="Scan the code on the job" ariaLabel="Scan job code"
+              onCode={(code) => setNumber(jobCodeFromScan(props, code) ?? number)} />
+          </span>
         </label>
         <DropdownWithAdd label="Customer (optional)" options={state.customers} value={customerId}
           onChange={(id, name) => { setCustomerId(id); setNewCustomer(name); }} />
@@ -2141,8 +2305,13 @@ function CreateJobSheet(props: Shared & {
         </p>
         <div className="grid">
           <label>Job / RO number
-            <input className="input big-input" value={number} maxLength={64}
-              onChange={(e) => setNumber(e.target.value)} autoComplete="off" />
+            <span className="scan-field">
+              <input className="input big-input grow" value={number} maxLength={64}
+                onChange={(e) => setNumber(e.target.value)} placeholder="Type or scan job code…" autoComplete="off" />
+              <ScanFieldButton openScanner={props.openScanner}
+                title="Scan the code on the job" ariaLabel="Scan job code"
+                onCode={(code) => setNumber(jobCodeFromScan(props, code) ?? number)} />
+            </span>
           </label>
           <DropdownWithAdd label="Customer (optional)" options={state.customers} value={customerId}
             onChange={(id, name) => { setCustomerId(id); setNewCustomer(name); }} />
@@ -2898,15 +3067,12 @@ function TechShell(props: Shared & { screen: Screen; setScreen: (s: Screen) => v
         )}
         {active === "jobs" && <TechJobs {...props} />}
       </main>
-      <nav className={can("receive") ? "bottom-nav" : "bottom-nav four"} aria-label="Tech">
+      <nav className={can("receive") ? "bottom-nav" : "bottom-nav three"} aria-label="Tech">
         <button className={active === "find" ? "bottom-link active" : "bottom-link"} onClick={() => setScreen("find")}>
           <span aria-hidden>⌕</span>Find
         </button>
         <button className={active === "move" ? "bottom-link active" : "bottom-link"} onClick={() => setScreen("move")}>
-          <span aria-hidden>⇄</span>Move
-        </button>
-        <button className="bottom-scan" onClick={props.openContextScanner} aria-label="Scan a part, location or job code">
-          Scan code
+          <span aria-hidden>⇄</span>Move parts
         </button>
         <button className={active === "jobs" ? "bottom-link active" : "bottom-link"} onClick={() => setScreen("jobs")}>
           <span aria-hidden>▤</span>Jobs
@@ -2933,9 +3099,15 @@ function TechFind(props: Shared) {
   return (
     <>
       <h1>Find a part</h1>
-      <p className="muted">Tap <strong>Scan code</strong> in the bottom bar: a part barcode opens the part, a location label (LOC:) shows what&apos;s in that bin, a job label (JOB:) opens the job. Or search below.</p>
-      <input className="input huge-input" placeholder="Search part number or description"
-        value={search} onChange={(e) => setSearch(e.target.value)} autoComplete="off" />
+      <p className="muted">Search below, or tap <strong>Scan</strong> beside the search: a part barcode opens the part, a location label (LOC:) shows what&apos;s in that bin, a job label (JOB:) opens the job.</p>
+      <span className="scan-field">
+        <input className="input huge-input grow" placeholder="Search or scan part…"
+          aria-label="Search parts"
+          value={search} onChange={(e) => setSearch(e.target.value)} autoComplete="off" />
+        <ScanFieldButton openScanner={props.openScanner}
+          title="Scan a part barcode" ariaLabel="Scan part barcode"
+          onCode={props.handleScannedCode} />
+      </span>
       {!q && <p className="muted">Or tap a part below. Locations show where it actually is.</p>}
       <div className="tech-cards">
         {results.map((p) => {
@@ -2976,7 +3148,7 @@ function TechFind(props: Shared) {
           );
         })}
         {results.length === 0 && (
-          <p className="notice">No part matches “{search}”. Tap Scan code in the bottom bar, or ask Parts/Admin to add it.</p>
+          <p className="notice">No part matches “{search}”. Tap Scan beside the search, or ask Parts/Admin to add it.</p>
         )}
       </div>
     </>
@@ -3024,25 +3196,49 @@ function OutstandingReturns(props: Shared & { job: Job }) {
 function TechJobs(props: Shared) {
   const { state, can } = props;
   const [labelJobId, setLabelJobId] = useState<string | null>(null);
-  const open = state.jobs.filter((j) => j.status === "open");
-  const finished = state.jobs.filter((j) => j.status === "done").slice(0, 10);
-  // Jobs-screen scan context: scanning the code on a job that isn't in
-  // the system yet (JOB: label or bare paperwork code) offers to
-  // create it — job codes can't all be pre-planned.
-  const { registerScanTarget, handleJobsScan } = props;
-  const jobsScanRef = useRef(handleJobsScan);
-  jobsScanRef.current = handleJobsScan;
-  useEffect(() => registerScanTarget({
-    title: "Scan the code on the job",
-    onCode: (code) => jobsScanRef.current(code),
-  }), [registerScanTarget]);
+  const [search, setSearch] = useState("");
+  const q = search.trim().toLowerCase();
+  const matches = (j: Job) => !q
+    || `${j.number} ${props.nameOf(state.customers, j.customerId)} ${j.note}`.toLowerCase().includes(q);
+  const open = state.jobs.filter((j) => j.status === "open" && matches(j));
+  const finished = state.jobs.filter((j) => j.status === "done" && matches(j)).slice(0, 10);
+  // Scan beside the job search: a known job code searches for it; an
+  // unknown JOB: label (or bare paperwork code — this is the Jobs
+  // screen) offers to create it, since job codes can't all be planned.
+  const onScanJobSearch = (code: string) => {
+    const scanned = parseScannedCode(props.stateRef.current, code);
+    const wrong = wrongCodeMessage(scanned, "job",
+      "use the Scan button beside the part search on the Find screen.");
+    if (wrong) { props.say(wrong); return; }
+    if (scanned.kind === "job") {
+      setSearch(scanned.job.number);
+      props.say(`Job ${scanned.job.number}${scanned.job.status === "done" ? " (finished)" : ""}.`);
+      return;
+    }
+    if (scanned.kind === "ambiguous") { props.say(unroutableMessage(scanned) ?? ""); return; }
+    const value = scanned.kind === "missing" ? scanned.value : code.trim();
+    if (can("create_jobs")) {
+      props.requestCreateJob(value, (job) => props.setDetailJobId(job.id));
+    } else {
+      setSearch(value);
+      props.say(`Job ${value} isn't in the system yet, and your role can't create jobs — ask Admin to allow "Create new jobs" for your role.`);
+    }
+  };
   return (
     <>
       <h1>Open jobs</h1>
+      <span className="scan-field">
+        <input className="input huge-input grow" placeholder="Search or scan job…"
+          aria-label="Search jobs"
+          value={search} onChange={(e) => setSearch(e.target.value)} autoComplete="off" />
+        <ScanFieldButton openScanner={props.openScanner}
+          title="Scan the code on the job" ariaLabel="Scan job code"
+          onCode={onScanJobSearch} />
+      </span>
       {can("create_jobs") && <AddJob {...props} tech />}
       {open.length === 0 && (
         <p className="muted">
-          No open jobs.{can("create_jobs")
+          {q ? `No open jobs match “${search}”.` : "No open jobs."}{can("create_jobs")
             ? " Create one above by typing the number, or scan the code on the job."
             : " Ask Admin to create one, or to allow creating jobs for your role."}
         </p>
@@ -3141,12 +3337,11 @@ function MoveForm(props: Shared & { move: MoveProps; tech: boolean }) {
   const returnOutstanding = isReturn && move.moveJobId && move.movePartId
     ? outstandingQty(state, move.moveJobId, move.movePartId) : 0;
 
-  // Scan-driven move: while this form is open, the single Scan code
-  // button fills whichever field the scanned code belongs to — part
-  // barcode/label -> part, LOC: label -> take-from / put-into location,
-  // JOB: label -> job. Scan in any order, then set quantity and confirm.
-  // List pickers below remain as the alternative for every field.
-  const { registerScanTarget } = props;
+  // Scan-driven move: each field has its own Scan button beside it —
+  // part, job, take-from, put-into — and that button only fills its
+  // field. A code of the wrong kind is pointed at the right field's
+  // Scan button, never silently filled into the wrong field. Fields
+  // can be scanned in any order; list pickers remain the alternative.
   const moveRef = useRef(move);
   moveRef.current = move;
   const scanCtxRef = useRef({
@@ -3160,18 +3355,32 @@ function MoveForm(props: Shared & { move: MoveProps; tech: boolean }) {
     canEditParts: props.can("edit_parts"), setDetailPartId: props.setDetailPartId,
   };
   const [scanStatus, setScanStatus] = useState("");
-  /** Transfer with both ends set: a rescan replaces the end scanned last. */
-  const lastLocFieldRef = useRef<"from" | "to">("to");
-  // Register once per mount so a part form opened over this (edit part)
-  // stays on top of the scan-target stack.
-  useEffect(() => registerScanTarget({
-    title: "Scan part, location or job code",
-    onCode: (code) => {
+  type MoveScanField = "part" | "job" | "from" | "to";
+  const handleMoveScan = (code: string, expected: MoveScanField) => {
       const { state: s, say, canCreateJobs, requestCreateJob, canEditParts, setDetailPartId } = scanCtxRef.current;
       const mv = moveRef.current;
       const type = mv.moveType;
       const note = (msg: string) => { setScanStatus(msg); say(msg); };
-      const scanned = parseScannedCode(s, code);
+      let scanned = parseScannedCode(s, code);
+      // A bare unknown code scanned with the Job field's button is a job
+      // code off the paperwork — treat it like a JOB: label.
+      if (scanned.kind === "unknown" && expected === "job") {
+        scanned = { kind: "missing", prefix: "JOB", value: code.trim(), raw: code.trim() };
+      }
+      const expectedKind = expected === "from" || expected === "to" ? "location" : expected;
+      const hint = expected === "part"
+        ? "use the Scan button beside the Part field for a part barcode."
+        : expected === "job"
+          ? "use the Scan button beside the Job field for a job label."
+          : expected === "from"
+            ? "use the Scan button beside Take part from for a location label."
+            : "use the Scan button beside the destination location field for a location label.";
+      const wrong = wrongCodeMessage(scanned, expectedKind, hint);
+      if (wrong) { note(wrong); return; }
+      if (scanned.kind === "unknown" && expectedKind === "location") {
+        note(`Location ${code.trim()} isn't in the system — check the label, or pick the location from the list.`);
+        return;
+      }
       // Scan-to-create in the move form: an unknown JOB: code while
       // issuing offers to create that job and fill this form's job
       // field. A return can't go to a brand-new job (nothing was
@@ -3201,41 +3410,26 @@ function MoveForm(props: Shared & { move: MoveProps; tech: boolean }) {
           ? s.stock.find((x) => x.partId === mv.movePartId && x.locationId === loc.id)?.qty ?? 0
           : null;
         const partName = s.parts.find((x) => x.id === mv.movePartId)?.partNumber;
-        if (type === "issue") {
+        if (expected === "from") {
+          if (type === "transfer" && loc.id === mv.moveTo) {
+            note(`${loc.code} is already the destination — both ends of a transfer can't be the same location.`);
+            return;
+          }
           const replaced = mv.moveFrom && mv.moveFrom !== loc.id;
           mv.setMoveFrom(loc.id);
-          lastLocFieldRef.current = "from";
           note(partHere === 0
             ? `Take-from set to ${loc.code} — careful, no ${partName} in stock there. Scan another location or pick from the list.`
             : `Take-from ${replaced ? "changed to" : "set to"} ${loc.code}${partHere !== null ? ` (${qtyFmt(partHere)} here)` : ""}.`);
-        } else if (type === "transfer") {
-          if (!mv.moveFrom) {
-            mv.setMoveFrom(loc.id); lastLocFieldRef.current = "from";
-            note(`Take-from set to ${loc.code}. Scan the destination location next.`);
-          } else if (!mv.moveTo) {
-            if (loc.id === mv.moveFrom) {
-              note(`${loc.code} is already the take-from location — scan the destination location.`);
-              return;
-            }
-            mv.setMoveTo(loc.id); lastLocFieldRef.current = "to";
-            note(`Move-to set to ${loc.code}.`);
-          } else {
-            const field = lastLocFieldRef.current;
-            const other = field === "from" ? mv.moveTo : mv.moveFrom;
-            if (loc.id === other) {
-              note(`${loc.code} is already the other end of this transfer — both ends can't be the same location.`);
-              return;
-            }
-            if (field === "from") mv.setMoveFrom(loc.id); else mv.setMoveTo(loc.id);
-            note(`${field === "from" ? "Take-from" : "Move-to"} changed to ${loc.code}.`);
-          }
         } else {
-          // receive / return / count: the location is where parts go.
+          // Destination: transfer move-to, or receive/return/count put-into.
+          if (type === "transfer" && loc.id === mv.moveFrom) {
+            note(`${loc.code} is already the take-from location — scan the destination location.`);
+            return;
+          }
           const replaced = mv.moveTo && mv.moveTo !== loc.id;
           mv.setMoveTo(loc.id);
-          lastLocFieldRef.current = "to";
           if (type === "count" && partHere !== null) mv.setMoveQty(partHere);
-          note(`${type === "count" ? "Counting at" : "Put-into"} ${replaced ? "changed to" : "set to"} ${loc.code}` +
+          note(`${type === "count" ? "Counting at" : type === "transfer" ? "Move-to" : "Put-into"} ${replaced ? "changed to" : "set to"} ${loc.code}` +
             (type === "count" && partHere !== null ? ` — ${qtyFmt(partHere)} on hand there now, adjust if your count differs.` : "."));
         }
         return;
@@ -3283,7 +3477,7 @@ function MoveForm(props: Shared & { move: MoveProps; tech: boolean }) {
         if (type === "return") {
           const jobId = mv.moveJobId;
           if (!jobId) {
-            note("Scan the job label first (or pick the job) — a return comes off the job the part was issued to.");
+            note("Scan the job first with the Scan button beside the Job field (or pick the job) — a return comes off the job the part was issued to.");
             return;
           }
           const line = outstandingOnJob(s, jobId).find((l) => l.partId === found.id);
@@ -3302,8 +3496,7 @@ function MoveForm(props: Shared & { move: MoveProps; tech: boolean }) {
           const first = s.stock.find((x) => x.partId === found.id && x.qty > 0);
           if (first) {
             mv.setMoveFrom(first.locationId);
-            lastLocFieldRef.current = "from";
-            note(`Part set to ${found.partNumber} — taking from ${s.locations.find((l) => l.id === first.locationId)?.code ?? "?"} (scan a location label to change it).`);
+            note(`Part set to ${found.partNumber} — taking from ${s.locations.find((l) => l.id === first.locationId)?.code ?? "?"} (scan a location label beside Take part from to change it).`);
             return;
           }
           note(`Part set to ${found.partNumber} — no stock anywhere. Scan a location label or pick one from the list.`);
@@ -3328,8 +3521,7 @@ function MoveForm(props: Shared & { move: MoveProps; tech: boolean }) {
       }
 
       note(`Barcode ${code.trim()} isn't in the system yet — ask Parts/Admin to add it.`);
-    },
-  }), [registerScanTarget]);
+  };
   // Keep the selected type legal for this role (e.g. tech landing on count).
   useEffect(() => {
     const returnFromJob = move.moveType === "return" && can("issue");
@@ -3362,7 +3554,8 @@ function MoveForm(props: Shared & { move: MoveProps; tech: boolean }) {
 
       {(move.moveType === "issue" || isReturn) && (
         <label className="field">{isReturn ? "Job this part was issued to" : "Job"}
-          <select className="input big-input" value={move.moveJobId} onChange={(e) => {
+          <span className="scan-field">
+          <select className="input big-input grow" value={move.moveJobId} onChange={(e) => {
             const jobId = e.target.value;
             move.setMoveJobId(jobId);
             if (isReturn) {
@@ -3385,6 +3578,10 @@ function MoveForm(props: Shared & { move: MoveProps; tech: boolean }) {
                 </option>
               ))}
           </select>
+          <ScanFieldButton openScanner={props.openScanner}
+            title="Scan the code on the job" ariaLabel="Scan job code"
+            onCode={(code) => handleMoveScan(code, "job")} />
+          </span>
           {isReturn ? (
             <span className="muted small">
               Returns only reverse parts issued to this job — you can&apos;t return
@@ -3392,8 +3589,8 @@ function MoveForm(props: Shared & { move: MoveProps; tech: boolean }) {
             </span>
           ) : can("create_jobs") ? (
             <span className="muted small">
-              Job not listed? Scan the code on the job with <strong>Scan code</strong> —
-              if it isn&apos;t in the system yet, you can create it on the spot.
+              Job not listed? Tap <strong>Scan</strong> beside this field and scan the
+              code on the job — if it isn&apos;t in the system yet, you can create it on the spot.
             </span>
           ) : null}
         </label>
@@ -3401,10 +3598,12 @@ function MoveForm(props: Shared & { move: MoveProps; tech: boolean }) {
 
       <label className="field">{isReturn ? "Part still out on this job" : "Part"}
         <PartPicker state={state} value={move.movePartId} big={tech}
+          openScanner={props.openScanner}
+          onScanCode={(code) => handleMoveScan(code, "part")}
           restrictPartIds={isReturn ? returnLines.map((l) => l.partId) : null}
           placeholder={isReturn && !move.moveJobId
             ? "Pick the job first…"
-            : isReturn ? "Choose a part still out on this job…" : undefined}
+            : isReturn ? "Search or scan a part still out on this job…" : undefined}
           emptyText={isReturn
             ? (move.moveJobId
               ? "Nothing is still out on this job, so nothing can be returned from it."
@@ -3438,14 +3637,9 @@ function MoveForm(props: Shared & { move: MoveProps; tech: boolean }) {
         </span>
         <span className="muted small">
           {scanStatus || (nextNeeded
-            ? `Scan the ${nextNeeded.toLowerCase()} code, or pick it from the list below. Codes can be scanned in any order.`
+            ? `Tap Scan beside the ${nextNeeded.toLowerCase()} field, or pick it from the list. Fields can be filled in any order.`
             : "Everything's filled in — check the quantity, then confirm below.")}
         </span>
-        {nextNeeded && (
-          <button type="button" className="btn scan" onClick={props.openContextScanner}>
-            Scan next code
-          </button>
-        )}
       </div>
       {part && (
         <p className="muted">
@@ -3473,23 +3667,33 @@ function MoveForm(props: Shared & { move: MoveProps; tech: boolean }) {
 
       {needsFrom && (
         <label className="field">Take part from
-          <select className="input big-input" value={move.moveFrom} onChange={(e) => move.setMoveFrom(e.target.value)}>
-            <option value="">Choose the location it is in now…</option>
-            {state.locations.map((l) => {
-              const qty = part ? state.stock.find((s) => s.partId === part.id && s.locationId === l.id)?.qty ?? 0 : null;
-              return <option key={l.id} value={l.id}>{l.code} — {l.name}{qty !== null ? ` (${qtyFmt(qty)} here)` : ""}</option>;
-            })}
-          </select>
+          <span className="scan-field">
+            <select className="input big-input grow" value={move.moveFrom} onChange={(e) => move.setMoveFrom(e.target.value)}>
+              <option value="">Choose or scan the location it is in now…</option>
+              {state.locations.map((l) => {
+                const qty = part ? state.stock.find((s) => s.partId === part.id && s.locationId === l.id)?.qty ?? 0 : null;
+                return <option key={l.id} value={l.id}>{l.code} — {l.name}{qty !== null ? ` (${qtyFmt(qty)} here)` : ""}</option>;
+              })}
+            </select>
+            <ScanFieldButton openScanner={props.openScanner}
+              title="Scan take-from location label" ariaLabel="Scan take-from location label"
+              onCode={(code) => handleMoveScan(code, "from")} />
+          </span>
         </label>
       )}
       {needsTo && (
         <label className="field">{move.moveType === "transfer" ? "Move part to" : move.moveType === "count" ? "Location you counted" : isReturn ? "Put part back into" : "Put part into"}
-          <select className="input big-input" value={move.moveTo} onChange={(e) => move.setMoveTo(e.target.value)}>
-            <option value="">Choose the location…</option>
-            {state.locations.map((l) => (
-              <option key={l.id} value={l.id}>{l.code} — {l.name}</option>
-            ))}
-          </select>
+          <span className="scan-field">
+            <select className="input big-input grow" value={move.moveTo} onChange={(e) => move.setMoveTo(e.target.value)}>
+              <option value="">Choose or scan the location…</option>
+              {state.locations.map((l) => (
+                <option key={l.id} value={l.id}>{l.code} — {l.name}</option>
+              ))}
+            </select>
+            <ScanFieldButton openScanner={props.openScanner}
+              title="Scan destination location label" ariaLabel="Scan destination location label"
+              onCode={(code) => handleMoveScan(code, "to")} />
+          </span>
         </label>
       )}
       <button className="btn primary huge" disabled={busy || visible.length === 0} onClick={() => {
@@ -3506,12 +3710,15 @@ function MoveForm(props: Shared & { move: MoveProps; tech: boolean }) {
 }
 
 /** Searchable part picker — a 200-part <select> is unusable on a phone. */
-function PartPicker({ state, value, onChange, placeholder, big, restrictPartIds, emptyText }: {
+function PartPicker({ state, value, onChange, placeholder, big, restrictPartIds, emptyText, openScanner, onScanCode }: {
   state: AppState; value: string; onChange: (id: string) => void;
   placeholder?: string; big?: boolean;
   /** When set, only these parts can be picked (returns: still out on job). */
   restrictPartIds?: string[] | null;
   emptyText?: string;
+  /** Scan button beside the search field, scoped to this picker. */
+  openScanner?: Shared["openScanner"];
+  onScanCode?: (code: string) => void;
 }) {
   const selected = state.parts.find((p) => p.id === value);
   const [query, setQuery] = useState("");
@@ -3528,14 +3735,22 @@ function PartPicker({ state, value, onChange, placeholder, big, restrictPartIds,
   ).slice(0, 12);
   return (
     <span className="picker">
-      <input
-        className={`input ${big ? "huge-input" : ""}`}
-        placeholder={selected ? `${selected.partNumber} — ${selected.description}` : (placeholder ?? "Search part number, barcode, description")}
-        value={open ? query : ""}
-        onFocus={() => { setOpen(true); setQuery(""); }}
-        onChange={(e) => { setQuery(e.target.value); setOpen(true); }}
-        autoComplete="off"
-      />
+      <span className="scan-field">
+        <input
+          className={`input grow ${big ? "huge-input" : ""}`}
+          placeholder={selected ? `${selected.partNumber} — ${selected.description}` : (placeholder ?? "Search or scan part…")}
+          aria-label="Search parts"
+          value={open ? query : ""}
+          onFocus={() => { setOpen(true); setQuery(""); }}
+          onChange={(e) => { setQuery(e.target.value); setOpen(true); }}
+          autoComplete="off"
+        />
+        {openScanner && onScanCode && (
+          <ScanFieldButton openScanner={openScanner}
+            title="Scan a part barcode" ariaLabel="Scan part barcode"
+            onCode={(code) => { setOpen(false); setQuery(""); onScanCode(code); }} />
+        )}
+      </span>
       {open && (
         <span className="picker-list">
           {results.map((p) => (
@@ -3548,7 +3763,7 @@ function PartPicker({ state, value, onChange, placeholder, big, restrictPartIds,
               </span>
             </button>
           ))}
-          {results.length === 0 && <span className="picker-item muted">{emptyText ?? "No parts match — use the Scan code button instead."}</span>}
+          {results.length === 0 && <span className="picker-item muted">{emptyText ?? "No parts match — tap Scan beside the search instead."}</span>}
           <button type="button" className="picker-item muted" onClick={() => setOpen(false)}>Close</button>
         </span>
       )}
@@ -3771,7 +3986,7 @@ function PartDetail(props: Shared & { partId: string; onClose: () => void }) {
         </div>
 
         {editing && can("edit_parts") && (
-          <PartForm {...props} editing={part} inOverlay onDone={() => setEditing(false)} />
+          <PartForm {...props} editing={part} onDone={() => setEditing(false)} />
         )}
 
         {can("edit_parts") && (

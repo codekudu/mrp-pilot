@@ -49,19 +49,24 @@ Phones / tablets / desktop (PWA, installable)
 status; reads QR, Data Matrix, PDF417, Aztec, Code 128/39/93, UPC/EAN,
 ITF and Codabar (native BarcodeDetector on Chrome/Android, ZXing
 elsewhere), torch toggle where supported, beep/vibration on a read,
-photo-of-label fallback and manual entry. There is ONE **Scan code**
-button per view (tech bottom bar / admin sidebar) and it is context-aware.
+photo-of-label fallback and manual entry. Every search/picker field has
+its own **Scan** button beside it, scoped to that field — part search,
+part picker, barcode field, location search/pickers, job search/pickers
+and the create-job number field. There is no single multi-use scan
+button in the footer/sidebar; what a scan does is obvious from where
+you tapped it, and a code of the wrong kind (e.g. a location label at a
+part field) is pointed at the right field's Scan button instead of
+being filled into the wrong field.
 
 **Scan-driven moves:** printed QR labels carry a type prefix —
 `LOC:<location code>` on every bin/shelf/truck, `PART:<part number>` on
 part bin labels, and optionally `JOB:<job number>` on job paperwork
-(supplier barcodes stay bare). With the move form open, scanning fills
-whichever field the code belongs to, in any order: part barcode/label →
-part, location label → take-from / put-into (transfer: first location
-scan = take-from, second = move-to; rescanning replaces the end scanned
-last and says so), job label → job (issue/return). A progress checklist
-shows what's filled and what's still needed, with a **Scan next code**
-button, so a move is scan-scan-scan, set quantity, confirm. Scanning a
+(supplier barcodes stay bare). In the move form each field — Part, Job,
+Take part from, destination location — has its own Scan button, so a
+move is scan beside each field in any order, set quantity, confirm
+(transfer take-from and move-to are separate fields with separate Scan
+buttons; rescanning a field replaces it and says so). A progress
+checklist shows what's filled and what's still needed. Scanning a
 location with none of the selected part warns instead of silently
 switching. List pickers remain for every field. Anywhere else, scanning
 a location label opens that location's stock, a job label opens that
@@ -76,16 +81,15 @@ job codes on paperwork can't all be pre-planned. Same offer in the move
 form while issuing (creates and fills the job field; a return can't go
 to a brand-new job). On the Jobs screen, a bare unknown code is also
 treated as a job code and offered for creation with confirm; everywhere
-else a bare unknown code stays part scan-to-add. Techs can also type a
+else a bare unknown code stays part scan-to-add; a bare unknown code at
+the move form's Job field is likewise treated as a job code. Techs can also type a
 job in on Tech → Jobs (**Create a job**, customer/note optional).
 Duplicate numbers offer to open/use the existing job. Old bin labels encoding the bare part number still
 work. Labels print from Admin → Locations (single label per location or
 **Print all location labels** sheet), from each job card (**Print job
-label**), and from part detail (bin label). With the add/edit part form
-open, scanning fills the barcode field, and a location label sets the
-starting location. The only extra scan buttons are **Scan next code**
-inside an in-progress move and one inside the part-detail overlay's
-edit form, which covers the footer/sidebar. Buttons use plain shop
+label**), and from part detail (bin label). In the add/edit part form,
+the Scan button beside the barcode field fills the barcode, and the one
+beside Starting location sets that location. Buttons use plain shop
 language ("Issue part to job", "Receive part into stock", "Return part
 to stock") — movement history uses the matching past tense.
 
@@ -104,7 +108,8 @@ npm run dev        # http://localhost:3000
 
 Sign in with the demo roster (PINs shown on screen): Mike/owner 1111,
 Sarah/admin 2222, Dana/parts 3333, Alex/tech 5555, Ben/tech 6666.
-Try: Scan (orange button) → type a new barcode → scan-to-add with opening
+Try: Parts search Scan (orange button beside the search) → type a new
+barcode → scan-to-add with opening
 stock; issue a part to RO-1042 as Alex; check Reports → Activity by person
 as Mike; change the permission matrix in Settings.
 
